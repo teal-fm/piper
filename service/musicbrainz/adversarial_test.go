@@ -1040,3 +1040,87 @@ func TestHydrateTrackPseudoReleaseFallback(t *testing.T) {
 		t.Fatalf("got ISRC=%q, want JPXX00000001", got.ISRC)
 	}
 }
+
+func TestSearchArtistMBIDsRawFirstAndCleanFallback(t *testing.T) {
+	var seenQueries []string
+	s := newTestMBService(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query().Get("query")
+		seenQueries = append(seenQueries, q)
+		switch {
+		case strings.Contains(q, `artist:"Tyler, The Creator"`):
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-tyler","name":"Tyler, The Creator","score":100}]}`), nil
+		case strings.Contains(q, `artist:"Simon & Garfunkel"`):
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-sg","name":"Simon & Garfunkel","score":100}]}`), nil
+		case strings.Contains(q, `artist:"YOASOBI"`):
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-yoasobi","name":"YOASOBI","score":100}]}`), nil
+		case strings.Contains(q, `artist:"Monster Siren Records & Guest"`):
+			return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+		case strings.Contains(q, `artist:"Monster Siren Records"`):
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-msr","name":"Monster Siren Records","score":100}]}`), nil
+		default:
+			return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+		}
+	})
+
+	cases := []struct {
+		input  string
+		wantID string
+	}{
+		{input: "Tyler, The Creator", wantID: "arid-tyler"},
+		{input: "Simon & Garfunkel", wantID: "arid-sg"},
+		{input: "YOASOBI - Topic", wantID: "arid-yoasobi"},
+		{input: "Monster Siren Records & Guest", wantID: "arid-msr"},
+	}
+
+	for _, tc := range cases {
+		ids, err := s.SearchArtistMBIDs(t.Context(), tc.input)
+		if err != nil {
+			t.Fatalf("SearchArtistMBIDs(%q) failed: %v", tc.input, err)
+		}
+		if len(ids) == 0 || ids[0] != tc.wantID {
+			t.Fatalf("SearchArtistMBIDs(%q) = %v, want %s (queries=%v)", tc.input, ids, tc.wantID, seenQueries)
+		}
+	}
+}
+
+func TestHydrateTrackReversedDualTitleFallback(t *testing.T) {
+	s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.deezer.com" {
+			t.Fatal("Deezer should not be called when reversed dual-title native fallback matches")
+		}
+		if r.URL.Path == "/ws/2/artist" {
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-yoasobi","name":"YOASOBI","score":100}]}`), nil
+		}
+		q := r.URL.Query().Get("query")
+		if strings.Contains(q, `recording:"夜に駆ける"`) {
+			return jsonResponse(http.StatusOK, `{
+				"recordings":[{
+					"id":"rec-yoru",
+					"title":"夜に駆ける",
+					"score":100,
+					"length":261000,
+					"isrcs":["JPU901902267"],
+					"artist-credit":[{"name":"YOASOBI","artist":{"id":"arid-yoasobi","name":"YOASOBI"}}],
+					"releases":[{"id":"rel-thebook","title":"THE BOOK","status":"Official","release-group":{"id":"rg-thebook","title":"THE BOOK","primary-type":"Album"}}]
+				}]
+			}`), nil
+		}
+		return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+	})
+
+	inputTitle := "Racing into the Night (夜に駆ける)"
+	got, err := HydrateTrack(s, models.Track{
+		Name:   inputTitle,
+		Album:  "THE BOOK",
+		Artist: []models.Artist{{Name: "YOASOBI - Topic"}},
+	})
+	if err != nil {
+		t.Fatalf("HydrateTrack failed: %v", err)
+	}
+	if got.RecordingMBID == nil || *got.RecordingMBID != "rec-yoru" {
+		t.Fatalf("got RecordingMBID=%v, want rec-yoru", got.RecordingMBID)
+	}
+	if got.Name != inputTitle {
+		t.Fatalf("expected display Name %q preserved, got %q", inputTitle, got.Name)
+	}
+}

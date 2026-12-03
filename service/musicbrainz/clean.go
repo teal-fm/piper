@@ -1,12 +1,15 @@
 package musicbrainz
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/dlclark/regexp2"
 )
+
+var artistTopicSuffixRegexp = regexp.MustCompile(`(?i)\s+[-–—]\s+topic$`)
 
 var symbols = "1234567890!@#$%^&*()-=_+[]{};\"|;'\\<>?/.,~`"
 
@@ -47,6 +50,7 @@ type MetadataCleaner struct {
 func NewMetadataCleaner(preferredScript string) *MetadataCleaner {
 	recordingPatterns := []string{
 		`(?<title>.+?)\s+(?<enclosed>\(.+\)|\[.+\]|\{.+\}|\<.+\>)$`,
+		`(?<title>.+?)\s*(?<enclosed>（.+）|【.+】)$`,
 		`(?<title>.+?)\s+?(?<feat>[\[\(]?(?:feat(?:uring)?|ft)\b\.?)\s*?(?<artists>.+)\s*`,
 		`(?<title>.+?)(?:\s+?[\u2010\u2012\u2013\u2014~/-])(?![^(]*\))(?<dash>.*)`,
 		`(?<title>.+?)\s+[+＋]\s+(?<collab>.+)$`,
@@ -54,6 +58,7 @@ func NewMetadataCleaner(preferredScript string) *MetadataCleaner {
 
 	releasePatterns := []string{
 		`(?<title>.+?)\s+(?<enclosed>\(.+\)|\[.+\]|\{.+\}|\<.+\>)$`,
+		`(?<title>.+?)\s*(?<enclosed>（.+）|【.+】)$`,
 	}
 
 	artistPatterns := []string{
@@ -214,6 +219,57 @@ func isPureLatinLetters(s string) bool {
 	return hasLatin
 }
 
+// StripArtistTopicSuffix removes trailing YouTube Music auto-generated
+// channel suffixes such as " - Topic".
+func (mc *MetadataCleaner) StripArtistTopicSuffix(text string) string {
+	return strings.TrimSpace(artistTopicSuffixRegexp.ReplaceAllString(strings.TrimSpace(text), ""))
+}
+
+func splitTrailingParenPair(text string) (left, inside string, ok bool) {
+	runes := []rune(strings.TrimSpace(text))
+	if len(runes) < 3 {
+		return "", "", false
+	}
+	closeCh := runes[len(runes)-1]
+	var openCh rune
+	switch closeCh {
+	case ')':
+		openCh = '('
+	case ']':
+		openCh = '['
+	case '）':
+		openCh = '（'
+	case '】':
+		openCh = '【'
+	default:
+		return "", "", false
+	}
+
+	depth := 0
+	openIdx := -1
+	for i := len(runes) - 1; i >= 0; i-- {
+		if runes[i] == closeCh {
+			depth++
+		} else if runes[i] == openCh {
+			depth--
+			if depth == 0 {
+				openIdx = i
+				break
+			}
+		}
+	}
+	if openIdx <= 0 {
+		return "", "", false
+	}
+
+	left = strings.TrimSpace(string(runes[:openIdx]))
+	inside = strings.TrimSpace(string(runes[openIdx+1 : len(runes)-1]))
+	if left == "" || inside == "" {
+		return "", "", false
+	}
+	return left, inside, true
+}
+
 // StripTrailingLatinParen strips a trailing "(English Title)" or "[English Title]"
 // suffix when the left side contains non-Latin letters and the enclosed text is
 // pure Latin non-guff text (e.g. "봄날 (Spring Day)" -> "봄날").
@@ -223,37 +279,8 @@ func (mc *MetadataCleaner) StripTrailingLatinParen(text string) (string, bool) {
 		return text, false
 	}
 
-	closeCh := text[len(text)-1]
-	var openCh byte
-	switch closeCh {
-	case ')':
-		openCh = '('
-	case ']':
-		openCh = '['
-	default:
-		return text, false
-	}
-
-	depth := 0
-	openIdx := -1
-	for i := len(text) - 1; i >= 0; i-- {
-		if text[i] == closeCh {
-			depth++
-		} else if text[i] == openCh {
-			depth--
-			if depth == 0 {
-				openIdx = i
-				break
-			}
-		}
-	}
-	if openIdx <= 0 {
-		return text, false
-	}
-
-	left := strings.TrimSpace(text[:openIdx])
-	inside := strings.TrimSpace(text[openIdx+1 : len(text)-1])
-	if left == "" || inside == "" {
+	left, inside, ok := splitTrailingParenPair(text)
+	if !ok {
 		return text, false
 	}
 	if !containsNonLatin(left) || !isPureLatinLetters(inside) {
@@ -265,11 +292,44 @@ func (mc *MetadataCleaner) StripTrailingLatinParen(text string) (string, bool) {
 	return left, true
 }
 
+// ExtractTrailingNativeTitle extracts the non-Latin title from reversed dual-title
+// strings like "Spring Day (봄날)", "Racing into the Night (夜に駆ける)", or
+// "Yi Jian Mei - 一翦梅".
+func (mc *MetadataCleaner) ExtractTrailingNativeTitle(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed != "" && mc.ParenChecker(trimmed) {
+		if left, inside, ok := splitTrailingParenPair(trimmed); ok {
+			if isPureLatinLetters(left) && containsNonLatin(inside) && !mc.IsParenTextLikelyGuff(inside) {
+				return inside, true
+			}
+		}
+	}
+
+	separators := []string{" - ", " – ", " — "}
+	bestIdx := -1
+	bestLen := 0
+	for _, sep := range separators {
+		if idx := strings.LastIndex(trimmed, sep); idx > bestIdx {
+			bestIdx = idx
+			bestLen = len(sep)
+		}
+	}
+	if bestIdx > 0 {
+		left := strings.TrimSpace(trimmed[:bestIdx])
+		right := strings.TrimSpace(trimmed[bestIdx+bestLen:])
+		if left != "" && right != "" && isPureLatinLetters(left) && containsNonLatin(right) && !mc.IsParenTextLikelyGuff(right) {
+			return right, true
+		}
+	}
+
+	return text, false
+}
+
 func (mc *MetadataCleaner) ParenChecker(text string) bool {
 	brackets := []struct {
 		open, close rune
 	}{
-		{'(', ')'}, {'[', ']'}, {'{', '}'}, {'<', '>'},
+		{'(', ')'}, {'[', ']'}, {'{', '}'}, {'<', '>'}, {'（', '）'}, {'【', '】'},
 	}
 	for _, pair := range brackets {
 		if strings.Count(text, string(pair.open)) != strings.Count(text, string(pair.close)) {
@@ -402,13 +462,13 @@ func (mc *MetadataCleaner) CleanRelease(text string) (string, bool) {
 }
 
 func (mc *MetadataCleaner) CleanArtist(text string) (string, bool) {
-	text = strings.TrimSpace(text)
+	original := strings.TrimSpace(text)
+	text = mc.StripArtistTopicSuffix(original)
+	changed := text != original
 
 	if !mc.ParenChecker(text) {
-		return text, false
+		return text, changed
 	}
-
-	var changed bool
 
 	for _, expr := range mc.artistExpressions {
 		match, _ := expr.FindStringMatch(text)

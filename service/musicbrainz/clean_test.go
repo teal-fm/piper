@@ -134,6 +134,36 @@ func TestCleanRecording(t *testing.T) {
 			want:     "Song Name (Re-Recorded)",
 			wantDone: false,
 		},
+		{
+			name:     "strips full-width official music video",
+			input:    "夜に駆ける【Official Music Video】",
+			want:     "夜に駆ける",
+			wantDone: true,
+		},
+		{
+			name:     "strips full-width instrumental",
+			input:    "曲名（Instrumental）",
+			want:     "曲名",
+			wantDone: true,
+		},
+		{
+			name:     "strips full-width remastered year",
+			input:    "曲名（Remastered 2020）",
+			want:     "曲名",
+			wantDone: true,
+		},
+		{
+			name:     "preserves full-width non-guff version",
+			input:    "曲名（別バージョン）",
+			want:     "曲名（別バージョン）",
+			wantDone: false,
+		},
+		{
+			name:     "preserves full-width non-guff language tag",
+			input:    "夜に駆ける（英語）",
+			want:     "夜に駆ける（英語）",
+			wantDone: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -239,6 +269,54 @@ func TestStripTrailingLatinParen(t *testing.T) {
 			got, ok := c.StripTrailingLatinParen(tt.input)
 			if got != tt.want || ok != tt.wantDone {
 				t.Errorf("StripTrailingLatinParen(%q) = (%q, %v), want (%q, %v)", tt.input, got, ok, tt.want, tt.wantDone)
+			}
+		})
+	}
+}
+
+func TestCleanArtist(t *testing.T) {
+	c := NewMetadataCleaner("Latin")
+	tests := []struct {
+		name     string
+		input    string
+		want     string
+		wantDone bool
+	}{
+		{name: "youtube topic hyphen", input: "YOASOBI - Topic", want: "YOASOBI", wantDone: true},
+		{name: "youtube topic en dash", input: "Fei Yu-Ching – Topic", want: "Fei Yu-Ching", wantDone: true},
+		{name: "collab ampersand split", input: "Monster Siren Records & Guest", want: "Monster Siren Records", wantDone: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := c.CleanArtist(tt.input)
+			if got != tt.want || ok != tt.wantDone {
+				t.Errorf("CleanArtist(%q) = (%q, %v), want (%q, %v)", tt.input, got, ok, tt.want, tt.wantDone)
+			}
+		})
+	}
+}
+
+func TestExtractTrailingNativeTitle(t *testing.T) {
+	c := NewMetadataCleaner("Latin")
+	tests := []struct {
+		name     string
+		input    string
+		want     string
+		wantDone bool
+	}{
+		{name: "korean in ascii paren", input: "Spring Day (봄날)", want: "봄날", wantDone: true},
+		{name: "japanese in ascii paren", input: "Racing into the Night (夜に駆ける)", want: "夜に駆ける", wantDone: true},
+		{name: "chinese after hyphen", input: "Yi Jian Mei - 一翦梅", want: "一翦梅", wantDone: true},
+		{name: "korean in full-width paren", input: "Spring Day（봄날）", want: "봄날", wantDone: true},
+		{name: "pure latin paren unchanged", input: "Don't You (Forget About Me)", want: "Don't You (Forget About Me)", wantDone: false},
+		{name: "native first dual title unchanged", input: "봄날 (Spring Day)", want: "봄날 (Spring Day)", wantDone: false},
+		{name: "guff suffix unchanged", input: "Song - Instrumental", want: "Song - Instrumental", wantDone: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := c.ExtractTrailingNativeTitle(tt.input)
+			if got != tt.want || ok != tt.wantDone {
+				t.Errorf("ExtractTrailingNativeTitle(%q) = (%q, %v), want (%q, %v)", tt.input, got, ok, tt.want, tt.wantDone)
 			}
 		})
 	}

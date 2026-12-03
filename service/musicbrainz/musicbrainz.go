@@ -440,13 +440,12 @@ func (s *Service) fetchArtistMBIDs(ctx context.Context, queryName string) ([]str
 // SearchArtistMBIDs resolves an artist name (including localized/romanized aliases)
 // to up to 3 top matching MusicBrainz artist MBIDs, caching both hits and misses.
 func (s *Service) SearchArtistMBIDs(ctx context.Context, artistName string) ([]string, error) {
-	cleaned, _ := s.cleaner.CleanArtist(artistName)
-	cleaned = strings.TrimSpace(cleaned)
-	if cleaned == "" {
+	rawName := strings.TrimSpace(s.cleaner.StripArtistTopicSuffix(artistName))
+	if rawName == "" {
 		return nil, nil
 	}
 
-	cacheKey := "arids:" + strings.ToLower(cleaned)
+	cacheKey := "arids:" + strings.ToLower(rawName)
 	if cached, found := s.getArtistCacheEntry(cacheKey); found {
 		if cached == "" {
 			return nil, nil
@@ -454,12 +453,19 @@ func (s *Service) SearchArtistMBIDs(ctx context.Context, artistName string) ([]s
 		return strings.Split(cached, ","), nil
 	}
 
-	ids, err := s.fetchArtistMBIDs(ctx, cleaned)
+	ids, err := s.fetchArtistMBIDs(ctx, rawName)
 	if err != nil {
 		return nil, err
 	}
+	cleaned, _ := s.cleaner.CleanArtist(rawName)
+	if len(ids) == 0 && ctx.Err() == nil && cleaned != "" && !strings.EqualFold(cleaned, rawName) {
+		if cleanIDs, cleanErr := s.fetchArtistMBIDs(ctx, cleaned); cleanErr == nil {
+			ids = cleanIDs
+		}
+	}
 	if len(ids) == 0 && ctx.Err() == nil {
-		if parts := strings.Fields(cleaned); len(parts) == 2 {
+		target := cmp.Or(cleaned, rawName)
+		if parts := strings.Fields(target); len(parts) == 2 {
 			reversed := parts[1] + " " + parts[0]
 			if revIDs, revErr := s.fetchArtistMBIDs(ctx, reversed); revErr == nil {
 				ids = revIDs
@@ -1256,6 +1262,14 @@ func HydrateTrack(mb *Service, track models.Track) (*models.Track, error) {
 	// stripped by isYouTubeSource (e.g. non-YT scrobbles of YTM dual titles).
 	if bestResult == nil && ctx.Err() == nil {
 		if nativeTitle, ok := mb.cleaner.StripTrailingRomanization(displayTitle); ok {
+			searchTiers2To4(nativeTitle)
+		}
+	}
+
+	// Search-only fallback for reversed dual titles like "Spring Day (봄날)",
+	// "Racing into the Night (夜に駆ける)", or "Yi Jian Mei - 一翦梅".
+	if bestResult == nil && ctx.Err() == nil {
+		if nativeTitle, ok := mb.cleaner.ExtractTrailingNativeTitle(displayTitle); ok {
 			searchTiers2To4(nativeTitle)
 		}
 	}
