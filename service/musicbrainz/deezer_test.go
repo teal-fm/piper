@@ -193,7 +193,9 @@ func TestLookupDeezerISRCVerificationAndErrors(t *testing.T) {
 			ID:       2153937227,
 			Title:    "Gangnam Style (Sped Up)",
 			Duration: 199,
-			Artist:   struct{ Name string `json:"name"` }{Name: "Psy"},
+			Artist: struct {
+				Name string `json:"name"`
+			}{Name: "Psy"},
 		}, "Gangnam Style", "PSY", "PSY", 0) {
 			t.Fatal("expected 'Gangnam Style (Sped Up)' not to match 'Gangnam Style'")
 		}
@@ -202,7 +204,9 @@ func TestLookupDeezerISRCVerificationAndErrors(t *testing.T) {
 			ID:       100,
 			Title:    "봄날",
 			Duration: 274,
-			Artist:   struct{ Name string `json:"name"` }{Name: "BTS"},
+			Artist: struct {
+				Name string `json:"name"`
+			}{Name: "BTS"},
 		}, "봄날 (Spring Day)", "BTS", "BTS", 0) {
 			t.Fatal("expected '봄날' to match '봄날 (Spring Day)'")
 		}
@@ -214,7 +218,9 @@ func TestLookupDeezerISRCVerificationAndErrors(t *testing.T) {
 			ID:       200,
 			Title:    "World is Mine (CPK! Remix)",
 			Duration: 226,
-			Artist:   struct{ Name string `json:"name"` }{Name: "ryo (supercell)"},
+			Artist: struct {
+				Name string `json:"name"`
+			}{Name: "ryo (supercell)"},
 		}
 		if s.matchesDeezerCandidate(cand, "World Is Mine", "ryo (supercell)", "ryo (supercell)", 0) {
 			t.Fatal("expected remix candidate not to match studio track request")

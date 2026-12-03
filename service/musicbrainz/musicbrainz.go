@@ -115,16 +115,16 @@ type artistCacheEntry struct {
 }
 
 type Service struct {
-	db            *db.DB
-	httpClient    *http.Client
-	limiter       *rate.Limiter
-	deezerLimiter *rate.Limiter
-	searchCache   map[string]cacheEntry       // In-memory cache for search results
-	artistCache   map[string]artistCacheEntry // In-memory cache for artist MBIDs
-	cacheMutex    sync.RWMutex                // Mutex to protect the caches
-	cacheTTL       time.Duration // Time-to-live for cache entries
-	retryBackoff   time.Duration // Base backoff between retries
-	hydrateTimeout time.Duration // Overall per-track HydrateTrack timeout
+	db             *db.DB
+	httpClient     *http.Client
+	limiter        *rate.Limiter
+	deezerLimiter  *rate.Limiter
+	searchCache    map[string]cacheEntry       // In-memory cache for search results
+	artistCache    map[string]artistCacheEntry // In-memory cache for artist MBIDs
+	cacheMutex     sync.RWMutex                // Mutex to protect the caches
+	cacheTTL       time.Duration               // Time-to-live for cache entries
+	retryBackoff   time.Duration               // Base backoff between retries
+	hydrateTimeout time.Duration               // Overall per-track HydrateTrack timeout
 	cleaner        MetadataCleaner
 	logger         *log.Logger
 }

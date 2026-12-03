@@ -181,9 +181,9 @@ func TestAdversarialSelectBestRecordingArtistPreference(t *testing.T) {
 	c := NewMetadataCleaner("Latin")
 	recs := []Recording{
 		{
-			ID:           "tribute-id",
-			Title:        "Hologram",
-			Score:        100,
+			ID:    "tribute-id",
+			Title: "Hologram",
+			Score: 100,
 			ArtistCredit: []ArtistCredit{{Name: "Tribute Band", Artist: struct {
 				ID       string `json:"id"`
 				Name     string `json:"name"`
@@ -191,9 +191,9 @@ func TestAdversarialSelectBestRecordingArtistPreference(t *testing.T) {
 			}{ID: "art-trib", Name: "Tribute Band"}}},
 		},
 		{
-			ID:           "orig-id",
-			Title:        "Hologram",
-			Score:        95,
+			ID:    "orig-id",
+			Title: "Hologram",
+			Score: 95,
 			ArtistCredit: []ArtistCredit{{Name: "NICO Touches the Walls", Artist: struct {
 				ID       string `json:"id"`
 				Name     string `json:"name"`
