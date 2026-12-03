@@ -417,6 +417,26 @@ func (s *Service) SearchArtistMBID(ctx context.Context, artistName string) (stri
 	return ids[0], nil
 }
 
+func (s *Service) fetchArtistMBIDs(ctx context.Context, queryName string) ([]string, error) {
+	endpoint := buildArtistSearchEndpoint(queryName)
+	resp, err := s.doRequestWithRetry(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("MusicBrainz artist search to %s returned status %d", endpoint, resp.StatusCode)
+	}
+
+	var result ArtistSearchResponse
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return nil, fmt.Errorf("failed to decode artist search response from %s: %w", endpoint, err)
+	}
+
+	return selectBestArtistMBIDs(result.Artists, queryName, 3), nil
+}
+
 // SearchArtistMBIDs resolves an artist name (including localized/romanized aliases)
 // to up to 3 top matching MusicBrainz artist MBIDs, caching both hits and misses.
 func (s *Service) SearchArtistMBIDs(ctx context.Context, artistName string) ([]string, error) {
@@ -434,23 +454,19 @@ func (s *Service) SearchArtistMBIDs(ctx context.Context, artistName string) ([]s
 		return strings.Split(cached, ","), nil
 	}
 
-	endpoint := buildArtistSearchEndpoint(cleaned)
-	resp, err := s.doRequestWithRetry(ctx, endpoint)
+	ids, err := s.fetchArtistMBIDs(ctx, cleaned)
 	if err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MusicBrainz artist search to %s returned status %d", endpoint, resp.StatusCode)
+	if len(ids) == 0 && ctx.Err() == nil {
+		if parts := strings.Fields(cleaned); len(parts) == 2 {
+			reversed := parts[1] + " " + parts[0]
+			if revIDs, revErr := s.fetchArtistMBIDs(ctx, reversed); revErr == nil {
+				ids = revIDs
+			}
+		}
 	}
 
-	var result ArtistSearchResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("failed to decode artist search response from %s: %w", endpoint, err)
-	}
-
-	ids := selectBestArtistMBIDs(result.Artists, cleaned, 3)
 	s.setArtistCacheEntry(cacheKey, strings.Join(ids, ","))
 	return ids, nil
 }
@@ -1236,6 +1252,14 @@ func HydrateTrack(mb *Service, track models.Track) (*models.Track, error) {
 		}
 	}
 
+	// Search-only fallback for "<native> - <romanization>" titles when not already
+	// stripped by isYouTubeSource (e.g. non-YT scrobbles of YTM dual titles).
+	if bestResult == nil && ctx.Err() == nil {
+		if nativeTitle, ok := mb.cleaner.StripTrailingRomanization(displayTitle); ok {
+			searchTiers2To4(nativeTitle)
+		}
+	}
+
 	// Search-only fallback for untitled-with-subtitle tracks like "Untitled #1 (Vaka)".
 	if bestResult == nil && ctx.Err() == nil {
 		if m := untitledSubtitleRegexp.FindStringSubmatch(displayTitle); len(m) == 2 {
@@ -1322,6 +1346,27 @@ func HydrateTrack(mb *Service, track models.Track) (*models.Track, error) {
 				if bestResult != nil {
 					break
 				}
+			}
+		}
+	}
+
+	// Pseudo-Release tracklist fallback for translated/romanized release editions
+	// whose track titles link directly to canonical native recording MBIDs.
+	if bestResult == nil && ctx.Err() == nil && len(arids) > 0 && track.Album != "" && isMostlyLatin(displayTitle) {
+		for _, aid := range arids[:min(2, len(arids))] {
+			if ctx.Err() != nil {
+				break
+			}
+			pseudoRecs, err := mb.GetPseudoReleaseRecordingsByArtistAndAlbum(ctx, aid, track.Album)
+			if err != nil {
+				mb.logger.Printf("Pseudo-release tracklist lookup failed for arid=%s album=%q: %v", aid, track.Album, err)
+				continue
+			}
+			if candidate := matchRecordingPhonetically(pseudoRecs, rankTrack, &mb.cleaner); candidate != nil {
+				acceptCandidate(candidate, rankTrack, true)
+			}
+			if bestResult != nil {
+				break
 			}
 		}
 	}

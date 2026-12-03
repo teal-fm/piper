@@ -404,7 +404,12 @@ func candidatePhoneticTitles(title string, cleaner *MetadataCleaner) []string {
 	return out
 }
 
-func buildPhoneticQueries(query string, cleaner *MetadataCleaner) []string {
+type phoneticQuery struct {
+	text         string
+	nonLatinOnly bool
+}
+
+func buildPhoneticQueries(query string, cleaner *MetadataCleaner) []phoneticQuery {
 	queryNorm := normalizePhonetic(query)
 	cleanedQuery := query
 	if cleaner != nil {
@@ -412,24 +417,40 @@ func buildPhoneticQueries(query string, cleaner *MetadataCleaner) []string {
 	}
 	cleanedQueryNorm := normalizePhonetic(cleanedQuery)
 
-	queries := make([]string, 0, 2)
+	queries := make([]phoneticQuery, 0, 3)
 	if len(queryNorm) >= 3 {
-		queries = append(queries, queryNorm)
+		queries = append(queries, phoneticQuery{text: queryNorm})
 	}
 	if len(cleanedQueryNorm) >= 3 && cleanedQueryNorm != queryNorm {
-		queries = append(queries, cleanedQueryNorm)
+		queries = append(queries, phoneticQuery{text: cleanedQueryNorm})
+	}
+	trimmedCleaned := strings.TrimSpace(cleanedQuery)
+	if strings.HasSuffix(trimmedCleaned, ")") {
+		if openIdx := strings.LastIndex(trimmedCleaned, "("); openIdx > 0 {
+			prefix := strings.TrimSpace(trimmedCleaned[:openIdx])
+			inner := strings.TrimSpace(trimmedCleaned[openIdx+1 : len(trimmedCleaned)-1])
+			if !unwantedVariantRegexp.MatchString(normalizeTitleForMatch(inner)) {
+				if prefixNorm := normalizePhonetic(prefix); len(prefixNorm) >= 4 &&
+					prefixNorm != queryNorm && prefixNorm != cleanedQueryNorm {
+					queries = append(queries, phoneticQuery{text: prefixNorm, nonLatinOnly: true})
+				}
+			}
+		}
 	}
 	return queries
 }
 
-func scorePhoneticTitleMatch(queries []string, candidate string, cleaner *MetadataCleaner) (sim float64, threshold float64) {
+func scorePhoneticTitleMatch(queries []phoneticQuery, candidate string, cleaner *MetadataCleaner) (sim float64, threshold float64) {
 	candIsNonLatin := hasPhoneticNonLatin(candidate)
 	candTitles := candidatePhoneticTitles(candidate, cleaner)
 	threshold = 0.78
 	for _, q := range queries {
-		qDigits := extractDigits(q)
+		if q.nonLatinOnly && !candIsNonLatin {
+			continue
+		}
+		qDigits := extractDigits(q.text)
 		qThresh := 0.78
-		if len(q) < 5 {
+		if len(q.text) < 5 {
 			qThresh = 0.85
 		}
 		for _, ct := range candTitles {
@@ -437,13 +458,13 @@ func scorePhoneticTitleMatch(queries []string, candidate string, cleaner *Metada
 				continue
 			}
 			if !candIsNonLatin {
-				if q == ct && 1.0 > sim {
+				if q.text == ct && 1.0 > sim {
 					sim = 1.0
 					threshold = 1.0
 				}
 				continue
 			}
-			s := phoneticSimilarity(q, ct)
+			s := phoneticSimilarity(q.text, ct)
 			if s >= qThresh && s > sim {
 				sim = s
 				threshold = qThresh

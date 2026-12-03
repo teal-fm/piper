@@ -87,6 +87,25 @@ func (s *Service) pickBestPhoneticRelease(releases []Release, album string) *Rel
 	return &releases[bestIdx]
 }
 
+func (s *Service) lookupRelease(ctx context.Context, releaseID string) (*releaseLookupResponse, error) {
+	lookupURL := fmt.Sprintf("https://musicbrainz.org/ws/2/release/%s?fmt=json&inc=recordings+artist-credits+isrcs", url.PathEscape(releaseID))
+	lookupResp, err := s.doRequestWithRetry(ctx, lookupURL)
+	if err != nil {
+		return nil, err
+	}
+	defer lookupResp.Body.Close()
+
+	if lookupResp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("MusicBrainz release lookup to %s returned status %d", lookupURL, lookupResp.StatusCode)
+	}
+
+	var rel releaseLookupResponse
+	if err := json.NewDecoder(lookupResp.Body).Decode(&rel); err != nil {
+		return nil, fmt.Errorf("failed to decode release lookup response: %w", err)
+	}
+	return &rel, nil
+}
+
 // GetReleaseRecordingsByArtistAndAlbum finds the best matching MusicBrainz
 // release for artistID+album and returns its track recordings, cached in memory.
 func (s *Service) GetReleaseRecordingsByArtistAndAlbum(ctx context.Context, artistID, album string) ([]Recording, error) {
@@ -140,20 +159,9 @@ func (s *Service) GetReleaseRecordingsByArtistAndAlbum(ctx context.Context, arti
 		return nil, nil
 	}
 
-	lookupURL := fmt.Sprintf("https://musicbrainz.org/ws/2/release/%s?fmt=json&inc=recordings+artist-credits+isrcs", url.PathEscape(picked.ID))
-	lookupResp, err := s.doRequestWithRetry(ctx, lookupURL)
+	rel, err := s.lookupRelease(ctx, picked.ID)
 	if err != nil {
 		return nil, err
-	}
-	defer lookupResp.Body.Close()
-
-	if lookupResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MusicBrainz release lookup to %s returned status %d", lookupURL, lookupResp.StatusCode)
-	}
-
-	var rel releaseLookupResponse
-	if err := json.NewDecoder(lookupResp.Body).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("failed to decode release lookup response: %w", err)
 	}
 
 	relMeta := Release{
@@ -182,6 +190,85 @@ func (s *Service) GetReleaseRecordingsByArtistAndAlbum(ctx context.Context, arti
 				rec.Releases = []Release{relMeta}
 			}
 			recs = append(recs, rec)
+		}
+	}
+
+	s.setCacheEntry(cacheKey, recs)
+	return recs, nil
+}
+
+// GetPseudoReleaseRecordingsByArtistAndAlbum queries MusicBrainz Pseudo-Releases
+// for artistID+album and returns tracklist recordings using the localized/translated
+// track titles mapped to canonical recording IDs.
+func (s *Service) GetPseudoReleaseRecordingsByArtistAndAlbum(ctx context.Context, artistID, album string) ([]Recording, error) {
+	artistID = strings.TrimSpace(artistID)
+	cleanedAlbum, _ := s.cleaner.CleanRelease(album)
+	cleanedAlbum = strings.TrimSpace(cleanedAlbum)
+	if artistID == "" || cleanedAlbum == "" {
+		return nil, nil
+	}
+
+	cacheKey := "pseudorel:" + artistID + "\x00" + normalizeTitleForMatch(cleanedAlbum)
+	if recs, found := s.getCacheEntry(cacheKey); found {
+		return recs, nil
+	}
+
+	query := fmt.Sprintf(`release:"%s" AND arid:%s AND status:"Pseudo-Release"`, escapeLuceneQuoted(cleanedAlbum), artistID)
+	searchURL := fmt.Sprintf("https://musicbrainz.org/ws/2/release?query=%s&fmt=json&limit=5", url.QueryEscape(query))
+
+	resp, err := s.doRequestWithRetry(ctx, searchURL)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("MusicBrainz pseudo-release search to %s returned status %d", searchURL, resp.StatusCode)
+	}
+
+	var searchRes releaseSearchResponse
+	if err := json.NewDecoder(resp.Body).Decode(&searchRes); err != nil {
+		return nil, fmt.Errorf("failed to decode pseudo-release search response: %w", err)
+	}
+
+	expectedNorm := normalizeTitleForMatch(album)
+	cleanedNorm := normalizeTitleForMatch(cleanedAlbum)
+	var picked []*Release
+	for i := range searchRes.Releases {
+		r := &searchRes.Releases[i]
+		if r.Status == "Pseudo-Release" && matchesExpectedAlbum(r.Title, expectedNorm, cleanedNorm, &s.cleaner) {
+			picked = append(picked, r)
+			if len(picked) >= 2 {
+				break
+			}
+		}
+	}
+	if len(picked) == 0 {
+		s.setCacheEntry(cacheKey, nil)
+		return nil, nil
+	}
+
+	var recs []Recording
+	for _, p := range picked {
+		rel, err := s.lookupRelease(ctx, p.ID)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range rel.Media {
+			for _, t := range m.Tracks {
+				rec := t.Recording
+				if rec.ID == "" {
+					continue
+				}
+				rec.Title = cmp.Or(t.Title, rec.Title)
+				rec.Length = cmp.Or(rec.Length, t.Length)
+				if len(rec.ArtistCredit) == 0 {
+					rec.ArtistCredit = t.ArtistCredit
+				}
+				// Clear releases so acceptCandidate hydrates canonical Official releases via rid lookup.
+				rec.Releases = nil
+				recs = append(recs, rec)
+			}
 		}
 	}
 

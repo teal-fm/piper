@@ -913,4 +913,130 @@ func TestAdversarialGauntletFixes(t *testing.T) {
 			t.Fatalf("HydrateTrack took %v, expected prompt cancellation near 50ms", elapsed)
 		}
 	})
+
+	t.Run("resolves YTM romanized dual title with reversed 2-word East Asian artist order", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "api.deezer.com" {
+				return jsonResponse(http.StatusOK, `{"data":[]}`), nil
+			}
+			switch r.URL.Path {
+			case "/ws/2/artist":
+				q := r.URL.Query().Get("query")
+				if strings.Contains(q, `artist:"Fei Yu-Ching"`) {
+					return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-fei","name":"費玉清","score":100,"aliases":[{"name":"Fei Yu-ching"}]}]}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+			case "/ws/2/release":
+				return jsonResponse(http.StatusOK, `{"releases":[]}`), nil
+			default:
+				q := r.URL.Query().Get("query")
+				if strings.Contains(q, `recording:"一翦梅"`) && strings.Contains(q, "arid:arid-fei") {
+					return jsonResponse(http.StatusOK, `{
+						"recordings":[{
+							"id":"rec-yijianmei",
+							"title":"一翦梅",
+							"score":100,
+							"length":224000,
+							"isrcs":["TWA471006010"],
+							"artist-credit":[{"name":"費玉清","artist":{"id":"arid-fei","name":"費玉清"}}],
+							"releases":[{"id":"rel-yjm","title":"精選輯","status":"Official","release-group":{"id":"rg-yjm","title":"精選輯","primary-type":"Album"}}]
+						}]
+					}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+			}
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:           "一翦梅 - Yi Jian Mei (xue hua piao piao bei feng xiao xiao)",
+			ServiceBaseUrl: "last.fm",
+			Artist:         []models.Artist{{Name: "Yu-Ching Fei"}},
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != "rec-yijianmei" {
+			t.Fatalf("got RecordingMBID=%v, want rec-yijianmei", got.RecordingMBID)
+		}
+		if got.Name != "一翦梅 - Yi Jian Mei (xue hua piao piao bei feng xiao xiao)" {
+			t.Fatalf("expected non-YT display Name preserved, got %q", got.Name)
+		}
+		if len(got.Artist) == 0 || got.Artist[0].Name != "費玉清" {
+			t.Fatalf("got Artist=%+v, want 費玉清", got.Artist)
+		}
+	})
+}
+
+func TestHydrateTrackPseudoReleaseFallback(t *testing.T) {
+	deezerCalled := false
+	s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.deezer.com" {
+			deezerCalled = true
+			return jsonResponse(http.StatusInternalServerError, ""), nil
+		}
+		switch r.URL.Path {
+		case "/ws/2/artist":
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-artist","name":"日本語アーティスト","score":100,"aliases":[{"name":"Japanese Artist"}]}]}`), nil
+		case "/ws/2/work":
+			return jsonResponse(http.StatusOK, `{"works":[]}`), nil
+		case "/ws/2/release":
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, `status:"Pseudo-Release"`) {
+				return jsonResponse(http.StatusOK, `{"releases":[{"id":"rel-pseudo","title":"THE ALBUM","status":"Pseudo-Release","date":"2020-01-01","release-group":{"id":"rg-album","title":"THE ALBUM","primary-type":"Album"}}]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"releases":[]}`), nil
+		case "/ws/2/release/rel-pseudo":
+			return jsonResponse(http.StatusOK, `{
+				"id":"rel-pseudo",
+				"title":"THE ALBUM",
+				"status":"Pseudo-Release",
+				"media":[{
+					"tracks":[{
+						"title":"Translated English Title",
+						"length":240000,
+						"artist-credit":[{"name":"Japanese Artist","artist":{"id":"arid-artist","name":"日本語アーティスト"}}],
+						"recording":{"id":"rec-canonical","title":"原題","length":240000}
+					}]
+				}]
+			}`), nil
+		case "/ws/2/recording":
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, "rid:rec-canonical") {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"rec-canonical",
+						"title":"原題",
+						"length":240000,
+						"isrcs":["JPXX00000001"],
+						"artist-credit":[{"name":"日本語アーティスト","artist":{"id":"arid-artist","name":"日本語アーティスト"}}],
+						"releases":[{"id":"rel-official","title":"THE ALBUM","status":"Official","date":"2020-01-01","release-group":{"id":"rg-album","title":"THE ALBUM","primary-type":"Album"}}]
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		default:
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		}
+	})
+
+	got, err := HydrateTrack(s, models.Track{
+		Name:   "Translated English Title",
+		Album:  "THE ALBUM",
+		Artist: []models.Artist{{Name: "Japanese Artist"}},
+	})
+	if err != nil {
+		t.Fatalf("HydrateTrack failed: %v", err)
+	}
+	if deezerCalled {
+		t.Fatal("Deezer should not be called when Pseudo-Release fallback matches")
+	}
+	if got.RecordingMBID == nil || *got.RecordingMBID != "rec-canonical" {
+		t.Fatalf("got RecordingMBID=%v, want rec-canonical", got.RecordingMBID)
+	}
+	if got.ReleaseMBID == nil || *got.ReleaseMBID != "rel-official" {
+		t.Fatalf("got ReleaseMBID=%v, want rel-official (must hydrate Official release, not Pseudo-Release)", got.ReleaseMBID)
+	}
+	if got.ISRC != "JPXX00000001" {
+		t.Fatalf("got ISRC=%q, want JPXX00000001", got.ISRC)
+	}
 }

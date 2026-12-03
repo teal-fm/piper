@@ -93,6 +93,9 @@ func TestMatchRecordingPhonetically(t *testing.T) {
 		{ID: "rec-7", Title: "恋するカレン (instrumental)", Length: 204000},
 		{ID: "rec-8", Title: "봄날", Length: 274000},
 		{ID: "rec-9", Title: "Группа крови", Length: 286000},
+		{ID: "rec-10", Title: "一翦梅", Length: 234000, ISRCs: []string{"TWA471006010"}},
+		{ID: "rec-11", Title: "Don't You", Length: 260000},
+		{ID: "rec-12", Title: "Rocket Man", Length: 281000},
 	}
 
 	tests := []struct {
@@ -107,6 +110,9 @@ func TestMatchRecordingPhonetically(t *testing.T) {
 		{name: "Xiang Jian Hen Wan", track: models.Track{Name: "Xiang Jian Hen Wan"}, wantID: "rec-5"},
 		{name: "Bomnal Hangul", track: models.Track{Name: "Bomnal"}, wantID: "rec-8"},
 		{name: "Gruppa Krovi Cyrillic", track: models.Track{Name: "Gruppa Krovi"}, wantID: "rec-9"},
+		{name: "Yi Jian Mei paren subtitle", track: models.Track{Name: "Yi Jian Mei (xue hua piao piao bei feng xiao xiao)"}, wantID: "rec-10"},
+		{name: "Latin paren title does not match shorter Latin candidate (Don't You)", track: models.Track{Name: "Don't You (Forget About Me)"}, wantID: ""},
+		{name: "Latin paren title does not match shorter Latin candidate (Rocket Man)", track: models.Track{Name: "Rocket Man (I Think It's Going to Be a Long, Long Time)"}, wantID: ""},
 		{name: "unrelated title returns nil", track: models.Track{Name: "Completely Different Song"}, wantID: ""},
 		{name: "duration mismatch rejected", track: models.Track{Name: "Koisuru Kalen", DurationMs: 500000}, wantID: ""},
 	}
