@@ -1,0 +1,226 @@
+package musicbrainz
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/teal-fm/piper/models"
+	"golang.org/x/time/rate"
+)
+
+func newTestMBAndDeezerService(rt recordingTransport) *Service {
+	s := newTestMBService(rt)
+	s.deezerLimiter = rate.NewLimiter(rate.Inf, 1)
+	return s
+}
+
+func TestHydrateTrackDeezerLastResort(t *testing.T) {
+	deezerSearches := 0
+	deezerTracks := 0
+	s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+		switch r.URL.Host {
+		case "api.deezer.com":
+			if r.URL.Path == "/search" {
+				deezerSearches++
+				return jsonResponse(http.StatusOK, `{
+					"data":[{
+						"id":998877,
+						"title":"Kimiwa Tennenshoku",
+						"duration":300,
+						"artist":{"name":"Eiichi Ohtaki"}
+					}]
+				}`), nil
+			}
+			if r.URL.Path == "/track/998877" {
+				deezerTracks++
+				return jsonResponse(http.StatusOK, `{"id":998877,"isrc":"JPU902002911"}`), nil
+			}
+		case "musicbrainz.org":
+			if r.URL.Path == "/ws/2/artist" {
+				return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-ohtaki","name":"大滝詠一","score":100,"aliases":[{"name":"Eiichi Ohtaki"}]}]}`), nil
+			}
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, `isrc:"JPU902002911"`) {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"c01d4352-6980-42ac-b635-9a413de4e47c",
+						"title":"君は天然色 (2021 Ver.)",
+						"score":100,
+						"length":301000,
+						"isrcs":["JPU902002911"],
+						"artist-credit":[{"name":"大滝詠一","artist":{"id":"arid-ohtaki","name":"大滝詠一"}}],
+						"releases":[{"id":"rel-alv","title":"A LONG VACATION","status":"Official","release-group":{"id":"rg-alv","title":"A LONG VACATION","primary-type":"Album"}}]
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		}
+		return jsonResponse(http.StatusNotFound, ""), nil
+	})
+
+	got, err := HydrateTrack(s, models.Track{
+		Name:   "Kimiwa Tennenshoku",
+		Album:  "a long vacation",
+		Artist: []models.Artist{{Name: "Eiichi Ohtaki"}},
+	})
+	if err != nil {
+		t.Fatalf("HydrateTrack failed: %v", err)
+	}
+	if got.RecordingMBID == nil || *got.RecordingMBID != "c01d4352-6980-42ac-b635-9a413de4e47c" {
+		t.Fatalf("got RecordingMBID=%v, want c01d4352-6980-42ac-b635-9a413de4e47c", got.RecordingMBID)
+	}
+	if got.ISRC != "JPU902002911" {
+		t.Fatalf("got ISRC=%q, want JPU902002911", got.ISRC)
+	}
+	if deezerSearches != 1 || deezerTracks != 1 {
+		t.Fatalf("deezer calls search=%d track=%d, want 1, 1", deezerSearches, deezerTracks)
+	}
+
+	// Second call with same artist+track should hit cached Deezer ISRC.
+	_, err = HydrateTrack(s, models.Track{
+		Name:   "Kimiwa Tennenshoku",
+		Album:  "Different Album",
+		Artist: []models.Artist{{Name: "Eiichi Ohtaki"}},
+	})
+	if err != nil {
+		t.Fatalf("second HydrateTrack failed: %v", err)
+	}
+	if deezerSearches != 1 || deezerTracks != 1 {
+		t.Fatalf("expected cached Deezer lookup, got search=%d track=%d", deezerSearches, deezerTracks)
+	}
+}
+
+func TestHydrateTrackSkipsDeezerWhenMBMatches(t *testing.T) {
+	deezerCalled := false
+	s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "api.deezer.com" {
+			deezerCalled = true
+		}
+		return jsonResponse(http.StatusOK, `{
+			"recordings":[{
+				"id":"rec-1",
+				"title":"Hardline",
+				"score":100,
+				"artist-credit":[{"name":"Julien Baker","artist":{"id":"art-1","name":"Julien Baker"}}]
+			}]
+		}`), nil
+	})
+
+	_, err := HydrateTrack(s, models.Track{
+		Name:   "Hardline",
+		Artist: []models.Artist{{Name: "Julien Baker"}},
+	})
+	if err != nil {
+		t.Fatalf("HydrateTrack failed: %v", err)
+	}
+	if deezerCalled {
+		t.Fatal("Deezer should not be called when MusicBrainz matches in an earlier tier")
+	}
+}
+
+func TestLookupDeezerISRCVerificationAndErrors(t *testing.T) {
+	t.Run("rejects mismatched title, artist, and duration", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{
+				"data":[
+					{"id":1,"title":"Wrong Song","duration":200,"artist":{"name":"Eiichi Ohtaki"}},
+					{"id":2,"title":"Kimiwa Tennenshoku","duration":200,"artist":{"name":"Cover Artist"}},
+					{"id":3,"title":"Kimiwa Tennenshoku","duration":400,"artist":{"name":"Eiichi Ohtaki"}}
+				]
+			}`), nil
+		})
+
+		isrc, err := s.LookupDeezerISRC(context.Background(), "Kimiwa Tennenshoku", "Eiichi Ohtaki", 200000)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if isrc != "" {
+			t.Fatalf("expected empty ISRC for rejected candidates, got %q", isrc)
+		}
+	})
+
+	t.Run("handles Deezer HTTP 500 gracefully in HydrateTrack", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "api.deezer.com" {
+				return jsonResponse(http.StatusInternalServerError, "boom"), nil
+			}
+			if r.URL.Path == "/ws/2/artist" {
+				return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		})
+
+		_, err := HydrateTrack(s, models.Track{
+			Name:   "Missing Song",
+			Artist: []models.Artist{{Name: "Missing Artist"}},
+		})
+		if err == nil || err.Error() != "no results found" {
+			t.Fatalf("got err=%v, want 'no results found'", err)
+		}
+	})
+
+	t.Run("matches dual-script Latin plus Hangul title before later compilation duplicate", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search" {
+				return jsonResponse(http.StatusOK, `{
+					"data":[
+						{"id":60726278,"title":"Gangnam Style (강남스타일)","duration":219,"artist":{"name":"Psy"}},
+						{"id":2153937227,"title":"Gangnam Style (Sped Up)","duration":199,"artist":{"name":"Psy"}},
+						{"id":394338432,"title":"Gangnam style","duration":219,"artist":{"name":"Psy"}}
+					]
+				}`), nil
+			}
+			if r.URL.Path == "/track/60726278" {
+				return jsonResponse(http.StatusOK, `{"id":60726278,"isrc":"USUM71210283"}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"id":394338432,"isrc":"FR0Z50017628"}`), nil
+		})
+
+		isrc, err := s.LookupDeezerISRC(context.Background(), "Gangnam Style", "PSY", 0)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if isrc != "USUM71210283" {
+			t.Fatalf("got ISRC=%q, want USUM71210283", isrc)
+		}
+	})
+
+	t.Run("rejects same-script modifier like Sped Up and matches Hangul plus Latin dual title", func(t *testing.T) {
+		s := newTestMBAndDeezerService(nil)
+		if s.matchesDeezerCandidate(deezerSearchTrack{
+			ID:       2153937227,
+			Title:    "Gangnam Style (Sped Up)",
+			Duration: 199,
+			Artist:   struct{ Name string `json:"name"` }{Name: "Psy"},
+		}, "Gangnam Style", "PSY", "PSY", 0) {
+			t.Fatal("expected 'Gangnam Style (Sped Up)' not to match 'Gangnam Style'")
+		}
+
+		if !s.matchesDeezerCandidate(deezerSearchTrack{
+			ID:       100,
+			Title:    "봄날",
+			Duration: 274,
+			Artist:   struct{ Name string `json:"name"` }{Name: "BTS"},
+		}, "봄날 (Spring Day)", "BTS", "BTS", 0) {
+			t.Fatal("expected '봄날' to match '봄날 (Spring Day)'")
+		}
+	})
+
+	t.Run("rejects unrequested variant like Remix unless input requests it", func(t *testing.T) {
+		s := newTestMBAndDeezerService(nil)
+		cand := deezerSearchTrack{
+			ID:       200,
+			Title:    "World is Mine (CPK! Remix)",
+			Duration: 226,
+			Artist:   struct{ Name string `json:"name"` }{Name: "ryo (supercell)"},
+		}
+		if s.matchesDeezerCandidate(cand, "World Is Mine", "ryo (supercell)", "ryo (supercell)", 0) {
+			t.Fatal("expected remix candidate not to match studio track request")
+		}
+		if !s.matchesDeezerCandidate(cand, "World Is Mine (Remix)", "ryo (supercell)", "ryo (supercell)", 0) {
+			t.Fatal("expected remix candidate to match explicit remix request")
+		}
+	})
+}
