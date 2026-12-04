@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/teal-fm/piper/db"
 	"github.com/teal-fm/piper/models"
@@ -793,5 +797,187 @@ func TestListenBrainzSubmission_WithMusicBrainzHydration(t *testing.T) {
 	}
 	if len(track.Artist) == 0 || track.Artist[0].Name != "Daft Punk" {
 		t.Errorf("Expected artist 'Daft Punk', got %v", track.Artist)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestClampQueryParamRunes(t *testing.T) {
+	short := "  Short Track  "
+	if got := clampQueryParam(short, 256); got != "Short Track" {
+		t.Fatalf("clampQueryParam(%q) = %q, want %q", short, got, "Short Track")
+	}
+
+	asciiLong := " " + strings.Repeat("a", 300) + " "
+	if got := clampQueryParam(asciiLong, 256); utf8.RuneCountInString(got) != 256 || !utf8.ValidString(got) {
+		t.Fatalf("ascii clamp runeCount=%d valid=%v, want 256 valid UTF-8", utf8.RuneCountInString(got), utf8.ValidString(got))
+	}
+
+	utf8Long := "  " + strings.Repeat("あ", 300) + "  "
+	gotUTF8 := clampQueryParam(utf8Long, 256)
+	if !utf8.ValidString(gotUTF8) || utf8.RuneCountInString(gotUTF8) != 256 || gotUTF8 != strings.Repeat("あ", 256) {
+		t.Fatalf("utf8 clamp failed: runeCount=%d valid=%v", utf8.RuneCountInString(gotUTF8), utf8.ValidString(gotUTF8))
+	}
+}
+
+func TestMusicBrainzSearchEndpoint(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	userID, _ := createTestUser(t, database)
+	sm := session.NewSessionManager(database)
+	apiKeyObj, err := sm.CreateAPIKey(userID, "mb-search-key", 30)
+	if err != nil {
+		t.Fatalf("CreateAPIKey failed: %v", err)
+	}
+	cookieSess := sm.CreateSession(userID, "atproto-sess")
+
+	t.Run("unauthenticated returns 401", func(t *testing.T) {
+		handler := session.WithAPIAuth(apiMusicBrainzSearch(nil), sm)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/musicbrainz/search?track=Song", nil)
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401", rr.Code)
+		}
+	})
+
+	t.Run("cookie-only session is rejected with 401", func(t *testing.T) {
+		handler := session.WithAPIAuth(apiMusicBrainzSearch(nil), sm)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/musicbrainz/search?track=Song", nil)
+		req.AddCookie(&http.Cookie{Name: "session", Value: cookieSess.ID})
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401 for cookie-only auth", rr.Code)
+		}
+	})
+
+	t.Run("empty params return 400", func(t *testing.T) {
+		mbService := musicbrainz.NewMusicBrainzService(nil)
+		handler := session.WithAPIAuth(apiMusicBrainzSearch(mbService), sm)
+		for _, target := range []string{"/api/v1/musicbrainz/search", "/api/v1/musicbrainz/search?track=%20%20"} {
+			req := httptest.NewRequest(http.MethodGet, target, nil)
+			req.Header.Set("Authorization", "Token "+apiKeyObj.ID)
+			rr := httptest.NewRecorder()
+			handler(rr, req)
+			if rr.Code != http.StatusBadRequest {
+				t.Fatalf("%s: status = %d, want 400", target, rr.Code)
+			}
+		}
+	})
+
+	t.Run("nil mbService returns 503", func(t *testing.T) {
+		handler := session.WithAPIAuth(apiMusicBrainzSearch(nil), sm)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/musicbrainz/search?track=Song", nil)
+		req.Header.Set("Authorization", "Token "+apiKeyObj.ID)
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("status = %d, want 503", rr.Code)
+		}
+	})
+
+	t.Run("clamps >256-rune query params and returns results", func(t *testing.T) {
+		mbService := musicbrainz.NewMusicBrainzService(nil)
+		var capturedQuery string
+		mbService.SetHTTPTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			capturedQuery = r.URL.Query().Get("query")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`{"recordings":[{"id":"rec-clamped","title":"Clamped","score":100}]}`)),
+			}, nil
+		}))
+
+		handler := session.WithAPIAuth(apiMusicBrainzSearch(mbService), sm)
+		longTrack := strings.Repeat("あ", 300)
+		longArtist := strings.Repeat("b", 270)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/musicbrainz/search?track="+longTrack+"&artist="+longArtist, nil)
+		req.Header.Set("Authorization", "Token "+apiKeyObj.ID)
+		rr := httptest.NewRecorder()
+		handler(rr, req)
+
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rr.Code, rr.Body.String())
+		}
+		wantQuery := `recording:"` + strings.Repeat("あ", 256) + `" AND artist:"` + strings.Repeat("b", 256) + `"`
+		if capturedQuery != wantQuery {
+			t.Fatalf("captured query = %q, want %q", capturedQuery, wantQuery)
+		}
+		var recs []musicbrainz.Recording
+		if err := json.Unmarshal(rr.Body.Bytes(), &recs); err != nil {
+			t.Fatalf("unmarshal response: %v", err)
+		}
+		if len(recs) != 1 || recs[0].ID != "rec-clamped" {
+			t.Fatalf("got recordings=%+v, want [rec-clamped]", recs)
+		}
+	})
+}
+
+func TestHydrateTrackBoundedPanicRecoveryAndCancellation(t *testing.T) {
+	// Zero-value *musicbrainz.Service triggers a real panic inside HydrateTrackContext
+	// when dereferencing uninitialized logger/cache fields. Running more calls than
+	// cap(backgroundHydrateSem) verifies each panic releases its semaphore slot.
+	for i := range cap(backgroundHydrateSem) + 2 {
+		_, err := hydrateTrackBounded(context.Background(), &musicbrainz.Service{}, models.Track{Name: "Panic Song"})
+		if err == nil || !strings.Contains(err.Error(), "hydration panic") {
+			t.Fatalf("iteration %d: expected hydration panic error, got %v", i, err)
+		}
+	}
+
+	// Fill all semaphore slots and verify canceled batchCtx returns without blocking.
+	for range cap(backgroundHydrateSem) {
+		backgroundHydrateSem <- struct{}{}
+	}
+	defer func() {
+		for range cap(backgroundHydrateSem) {
+			<-backgroundHydrateSem
+		}
+	}()
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err := hydrateTrackBounded(canceledCtx, &musicbrainz.Service{}, models.Track{Name: "Blocked Song"})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled when semaphore full and batchCtx canceled, got %v", err)
+	}
+}
+
+func TestHydrateAndSubmitTracksPublishesAfterHydrationBudgetExpires(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	userID, _ := createTestUser(t, database)
+	track := models.Track{
+		Name:       "Timeout Test Song",
+		Artist:     []models.Artist{{Name: "Timeout Artist"}},
+		Timestamp:  time.Unix(1704067200, 0).UTC(),
+		HasStamped: true,
+	}
+	trackID, err := database.SaveTrack(userID, db.SourceListenBrainz, &track)
+	if err != nil {
+		t.Fatalf("SaveTrack failed: %v", err)
+	}
+
+	expiredCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Passing a panicking zero-value service proves hydration is skipped once expiredCtx
+	// is done, while PublishStoredPlay still runs under a fresh 30s context.
+	hydrateAndSubmitTracksWithCtx(expiredCtx, database, nil, &musicbrainz.Service{}, userID, db.SourceListenBrainz, []savedListen{
+		{trackID: trackID, track: track},
+	})
+
+	plays, err := database.ListUnpublishedPlays(userID, 10, 0)
+	if err != nil {
+		t.Fatalf("ListUnpublishedPlays failed: %v", err)
+	}
+	if len(plays) != 1 || plays[0].TrackID != trackID || plays[0].Attempts != 1 {
+		t.Fatalf("expected 1 claimed submission attempt for track %d, got %+v", trackID, plays)
 	}
 }

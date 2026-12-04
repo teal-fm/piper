@@ -175,6 +175,36 @@ func TestUpdateTrack(t *testing.T) {
 	}
 }
 
+func TestHasTrackListenPreservesSubmittedNameAcrossUpdateTrack(t *testing.T) {
+	db := newTestDB(t)
+	uid := createTestUser(t, db)
+	ts := time.Unix(1700000000, 0).UTC()
+	id, err := db.SaveTrack(uid, SourceListenBrainz, &models.Track{
+		Name:      "死神 - Shinigami",
+		Artist:    []models.Artist{{Name: "Kenshi Yonezu"}},
+		Timestamp: ts,
+	})
+	if err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+	if err := db.UpdateTrack(id, SourceListenBrainz, &models.Track{
+		Name:      "死神",
+		Artist:    []models.Artist{{Name: "米津玄師"}},
+		Timestamp: ts,
+	}); err != nil {
+		t.Fatalf("update: %v", err)
+	}
+
+	existsRaw, err := db.HasTrackListen(uid, SourceListenBrainz, "死神 - Shinigami", ts)
+	if err != nil || !existsRaw {
+		t.Fatalf("HasTrackListen raw=(%v, %v), want (true, nil)", existsRaw, err)
+	}
+	existsStripped, err := db.HasTrackListen(uid, SourceListenBrainz, "死神", ts)
+	if err != nil || !existsStripped {
+		t.Fatalf("HasTrackListen stripped=(%v, %v), want (true, nil)", existsStripped, err)
+	}
+}
+
 func TestUpdateTrackRejectsForeignOrInvalidSource(t *testing.T) {
 	db := newTestDB(t)
 	uid := createTestUser(t, db)

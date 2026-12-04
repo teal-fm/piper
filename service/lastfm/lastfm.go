@@ -392,25 +392,23 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 		l.logger.Printf("now playing track for %s: %s - %s", username, nowPlayingTrack.Artist.Text, nowPlayingTrack.Name)
 		l.mu.Lock()
 		lastSeen, existed := l.lastSeenNowPlaying[username]
-		// if our current track matches with last seen
-		// just compare artist/album/name for now
-		if existed && lastSeen.Album == nowPlayingTrack.Album && lastSeen.Name == nowPlayingTrack.Name && lastSeen.Artist == nowPlayingTrack.Artist {
+		changed := !existed || lastSeen.Album != nowPlayingTrack.Album || lastSeen.Name != nowPlayingTrack.Name || lastSeen.Artist != nowPlayingTrack.Artist
+		if changed {
+			l.lastSeenNowPlaying[username] = nowPlayingTrack
+		}
+		l.mu.Unlock()
+
+		if !changed {
 			l.logger.Printf("current track matches last seen track for %s", username)
 		} else {
 			l.logger.Printf("current track does not match last seen track for %s", username)
-			// aha! we record this!
-			l.lastSeenNowPlaying[username] = nowPlayingTrack
-
-			// Publish playing now status
 			if l.playingNowService != nil {
-				// Convert Last.fm track to models.Track format
 				piperTrack := l.convertLastFMTrackToModelsTrack(nowPlayingTrack)
 				if err := l.playingNowService.PublishPlayingNow(ctx, user.ID, piperTrack); err != nil {
 					l.logger.Printf("Error publishing playing now for user %s: %v", username, err)
 				}
 			}
 		}
-		l.mu.Unlock()
 	} else {
 		// No now playing track - clear playing now status
 		if l.playingNowService != nil {
@@ -476,11 +474,15 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 			HasStamped: true,
 		}
 
-		hydratedTrack, err := musicbrainz.HydrateTrack(l.musicBrainzService, baseTrack)
-		if err != nil {
-			l.logger.Printf("error hydrating track for user %s: %s - %s: %v", username, track.Artist.Text, track.Name, err)
-			// we can use the track without MBIDs, it's still valid
-			hydratedTrack = &baseTrack
+		hydratedTrack := &baseTrack
+		if l.musicBrainzService != nil {
+			var err error
+			hydratedTrack, err = musicbrainz.HydrateTrackContext(ctx, l.musicBrainzService, baseTrack)
+			if err != nil {
+				l.logger.Printf("error hydrating track for user %s: %s - %s: %v", username, track.Artist.Text, track.Name, err)
+				// we can use the track without MBIDs, it's still valid
+				hydratedTrack = &baseTrack
+			}
 		}
 		_, err = l.db.SaveTrack(user.ID, db.SourceLastfm, hydratedTrack)
 		if err != nil {
