@@ -1,6 +1,6 @@
 {
   "name": "piper",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "private": true,
   "scripts": {
     "changeset": "changeset",
