@@ -422,3 +422,40 @@ func TestStripTrailingNonLatinParen(t *testing.T) {
 		})
 	}
 }
+
+func TestSplitBilingualArtist(t *testing.T) {
+	c := NewMetadataCleaner()
+	tests := []struct {
+		name         string
+		input        string
+		wantNonLatin string
+		wantLatin    string
+		wantOK       bool
+	}{
+		{name: "cjk then english multi-word", input: "宇宙人 Cosmos People", wantNonLatin: "宇宙人", wantLatin: "Cosmos People", wantOK: true},
+		{name: "with topic suffix", input: "宇宙人 Cosmos People - Topic", wantNonLatin: "宇宙人", wantLatin: "Cosmos People", wantOK: true},
+		{name: "english then cjk", input: "Cosmos People 宇宙人", wantNonLatin: "宇宙人", wantLatin: "Cosmos People", wantOK: true},
+		{name: "multi-word non-latin and latin", input: "藤井 風 Fujii Kaze", wantNonLatin: "藤井 風", wantLatin: "Fujii Kaze", wantOK: true},
+		{name: "single ideograph plus latin", input: "嵐 ARASHI", wantNonLatin: "嵐", wantLatin: "ARASHI", wantOK: true},
+		{name: "uppercase X in band name kept", input: "Monsta X 몬스타엑스", wantNonLatin: "몬스타엑스", wantLatin: "Monsta X", wantOK: true},
+		{name: "short DJ prefix rejected", input: "DJ 松永", wantOK: false},
+		{name: "single token mixed script rejected", input: "Official髭男dism", wantOK: false},
+		{name: "collaboration word rejected", input: "m-flo loves 日之内エミ", wantOK: false},
+		{name: "with collaboration rejected", input: "ArtistA with 歌手B", wantOK: false},
+		{name: "and collaboration rejected", input: "ArtistA and 歌手B", wantOK: false},
+		{name: "lowercase x collaboration rejected", input: "ArtistA x 歌手B", wantOK: false},
+		{name: "attached ampersand rejected", input: "ArtistA &歌手B", wantOK: false},
+		{name: "pure latin unchanged", input: "Tyler, The Creator", wantOK: false},
+		{name: "single word cjk unchanged", input: "宇宙人", wantOK: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotNL, gotLat, gotOK := c.SplitBilingualArtist(tt.input)
+			if gotOK != tt.wantOK || gotNL != tt.wantNonLatin || gotLat != tt.wantLatin {
+				t.Errorf("SplitBilingualArtist(%q) = (%q, %q, %v), want (%q, %q, %v)",
+					tt.input, gotNL, gotLat, gotOK, tt.wantNonLatin, tt.wantLatin, tt.wantOK)
+			}
+		})
+	}
+}

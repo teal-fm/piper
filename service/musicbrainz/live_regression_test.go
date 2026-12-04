@@ -651,6 +651,18 @@ func TestLiveMusicBrainzRegression(t *testing.T) {
 			wantRecordingMBID: "cfd041f1-a94f-4365-aef4-35bb248b86dc",
 			wantAlbumContains: "Three Cheers",
 		},
+		{
+			name: "Cosmos People Bilingual",
+			track: models.Track{
+				Name:           "Dear You",
+				Album:          "Dear You",
+				ServiceBaseUrl: "https://music.youtube.com",
+				Artist:         []models.Artist{{Name: "宇宙人 Cosmos People"}},
+			},
+			wantRecordingMBID:  "2297d4d2-ac45-4450-bdc9-949ac4452603",
+			wantArtistContains: "宇宙人",
+			wantISRC:           "TWK232616207",
+		},
 	}
 
 	for _, tc := range tests {

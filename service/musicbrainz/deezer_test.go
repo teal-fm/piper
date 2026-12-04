@@ -396,4 +396,60 @@ func TestDeezerMultiArtistQuotaDurationAndVariants(t *testing.T) {
 			t.Fatal("expected artistFiltered=false not to bypass artist check via album match")
 		}
 	})
+
+	t.Run("resolves bilingual YTM artist on Deezer after non-matching CJK artist query", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search" {
+				q := r.URL.Query().Get("q")
+				switch {
+				case strings.Contains(q, `artist:"宇宙人 Cosmos People"`):
+					return jsonResponse(http.StatusOK, `{"data":[]}`), nil
+				case strings.Contains(q, `artist:"宇宙人"`):
+					return jsonResponse(http.StatusOK, `{
+						"data":[{"id":1,"title":"Other Song","duration":200,"artist":{"name":"宇宙人 (JP)"}}]
+					}`), nil
+				case strings.Contains(q, `artist:"Cosmos People"`):
+					return jsonResponse(http.StatusOK, `{
+						"data":[{"id":777,"title":"Dear You","duration":235,"artist":{"name":"Cosmos People"}}]
+					}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"data":[]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"id":777,"isrc":"TWA531900777"}`), nil
+		})
+
+		isrc, err := s.lookupDeezerISRC(context.Background(), "Dear You", "宇宙人 Cosmos People", "", 0)
+		if err != nil || isrc != "TWA531900777" {
+			t.Fatalf("got (%q, %v), want ('TWA531900777', nil)", isrc, err)
+		}
+
+		// Cleaned artist with collaboration suffix should still split primary bilingual artist.
+		isrcCleaned, err := s.lookupDeezerISRC(context.Background(), "Dear You", "宇宙人 Cosmos People, Guest", "", 0)
+		if err != nil || isrcCleaned != "TWA531900777" {
+			t.Fatalf("cleaned bilingual got (%q, %v), want ('TWA531900777', nil)", isrcCleaned, err)
+		}
+	})
+
+	t.Run("does not split bilingual collaboration with keyword into featured artist", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search" {
+				q := r.URL.Query().Get("q")
+				if strings.Contains(q, `artist:"歌手B"`) {
+					t.Errorf("unexpected standalone featured artist query: %s", q)
+				}
+				if strings.Contains(q, `artist:"ArtistA"`) {
+					return jsonResponse(http.StatusOK, `{
+						"data":[{"id":888,"title":"Duet Song","duration":200,"artist":{"name":"歌手B"}}]
+					}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"data":[]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"id":888,"isrc":"JPXX00000888"}`), nil
+		})
+
+		isrc, err := s.lookupDeezerISRC(context.Background(), "Duet Song", "ArtistA with 歌手B", "", 0)
+		if err != nil || isrc != "" {
+			t.Fatalf("got (%q, %v), want ('', nil)", isrc, err)
+		}
+	})
 }

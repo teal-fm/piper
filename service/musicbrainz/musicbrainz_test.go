@@ -245,6 +245,28 @@ func TestSearchArtistMBIDsRawFirstAndCleanFallback(t *testing.T) {
 			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-msr","name":"Monster Siren Records","score":100}]}`), nil
 		case strings.Contains(q, `artist:"Person Unindexed"`):
 			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-spurious","name":"Person Unindexed","score":100}]}`), nil
+		case strings.Contains(q, `artist:"宇宙人 Cosmos People"`):
+			return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+		case strings.Contains(q, `artist:"宇宙人"`):
+			return jsonResponse(http.StatusOK, `{
+				"artists":[
+					{"id":"arid-cosmos-jp","name":"宇宙人","score":100,"aliases":[{"name":"Uchuujin"}]},
+					{"id":"arid-cosmos-tw","name":"宇宙人","score":100,"aliases":[{"name":"Cosmos People"}]}
+				]
+			}`), nil
+		case strings.Contains(q, `artist:"Cosmos People"`):
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-cosmos-tw","name":"宇宙人","score":100,"aliases":[{"name":"Cosmos People"}]}]}`), nil
+		case strings.Contains(q, `artist:"ARASHI 嵐"`):
+			t.Errorf("2-word bilingual artist should skip reversed-word query: %s", q)
+			return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+		case strings.Contains(q, `artist:"嵐 ARASHI"`):
+			return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+		case strings.Contains(q, `artist:"嵐"`):
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-arashi","name":"嵐","score":100,"aliases":[{"name":"ARASHI"}]}]}`), nil
+		case strings.Contains(q, `artist:"ARASHI"`):
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-arashi","name":"嵐","score":100,"aliases":[{"name":"ARASHI"}]}]}`), nil
+		case strings.Contains(q, `artist:"松永"`):
+			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-spurious-matsunaga","name":"松永","score":100}]}`), nil
 		default:
 			return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
 		}
@@ -258,6 +280,9 @@ func TestSearchArtistMBIDsRawFirstAndCleanFallback(t *testing.T) {
 		{input: "Simon & Garfunkel", wantID: "arid-sg"},
 		{input: "YOASOBI - Topic", wantID: "arid-yoasobi"},
 		{input: "Monster Siren Records & Guest", wantID: "arid-msr"},
+		{input: "宇宙人 Cosmos People", wantID: "arid-cosmos-tw"},
+		{input: "宇宙人 Cosmos People - Topic", wantID: "arid-cosmos-tw"},
+		{input: "嵐 ARASHI", wantID: "arid-arashi"},
 	}
 
 	for _, tc := range cases {
@@ -268,6 +293,11 @@ func TestSearchArtistMBIDsRawFirstAndCleanFallback(t *testing.T) {
 		if len(ids) == 0 || ids[0] != tc.wantID {
 			t.Fatalf("SearchArtistMBIDs(%q) = %v, want %s", tc.input, ids, tc.wantID)
 		}
+	}
+
+	// Unindexed "DJ 松永" must not strip short Latin prefix "DJ" to match bare "松永".
+	if djIDs, err := s.SearchArtistMBIDs(t.Context(), "DJ 松永"); err != nil || len(djIDs) != 0 {
+		t.Fatalf("expected unindexed DJ 松永 not to split into 松永, got (%v, %v)", djIDs, err)
 	}
 
 	// Non-hyphenated 2-word Western artist names should not resolve to a different Latin artist when reversed.

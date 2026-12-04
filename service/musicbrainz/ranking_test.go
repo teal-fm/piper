@@ -38,6 +38,74 @@ func TestSelectBestRecordingArtistPreference(t *testing.T) {
 	if got == nil || got.ID != "orig-id" {
 		t.Fatalf("got %+v, want orig-id", got)
 	}
+
+	cosmosRecs := []Recording{
+		{
+			ID:    "cover-id",
+			Title: "一起去跑步",
+			Score: 100,
+			ArtistCredit: []ArtistCredit{{Name: "Other Band", Artist: struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				SortName string `json:"sort-name,omitempty"`
+			}{ID: "art-other", Name: "Other Band"}}},
+		},
+		{
+			ID:    "cosmos-id",
+			Title: "一起去跑步",
+			Score: 95,
+			ArtistCredit: []ArtistCredit{{Name: "宇宙人", Artist: struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				SortName string `json:"sort-name,omitempty"`
+			}{ID: "75fffb0e-184a-403f-8d5d-9dd822a58217", Name: "宇宙人"}}},
+		},
+	}
+	gotCosmos := selectBestRecording(cosmosRecs, models.Track{
+		Name:   "一起去跑步",
+		Artist: []models.Artist{{Name: "宇宙人 Cosmos People"}},
+	}, c)
+	if gotCosmos == nil || gotCosmos.ID != "cosmos-id" {
+		t.Fatalf("got %+v for bilingual artist preference, want cosmos-id", gotCosmos)
+	}
+
+	gotCosmosGuest := selectBestRecording(cosmosRecs, models.Track{
+		Name:   "一起去跑步",
+		Artist: []models.Artist{{Name: "宇宙人 Cosmos People & Guest"}},
+	}, c)
+	if gotCosmosGuest == nil || gotCosmosGuest.ID != "cosmos-id" {
+		t.Fatalf("got %+v for cleaned bilingual artist preference, want cosmos-id", gotCosmosGuest)
+	}
+
+	withCollabRecs := []Recording{
+		{
+			ID:    "featured-solo-id",
+			Title: "Collab Song",
+			Score: 100,
+			ArtistCredit: []ArtistCredit{{Name: "歌手B", Artist: struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				SortName string `json:"sort-name,omitempty"`
+			}{ID: "art-b", Name: "歌手B"}}},
+		},
+		{
+			ID:    "primary-a-id",
+			Title: "Collab Song",
+			Score: 95,
+			ArtistCredit: []ArtistCredit{{Name: "ArtistA", Artist: struct {
+				ID       string `json:"id"`
+				Name     string `json:"name"`
+				SortName string `json:"sort-name,omitempty"`
+			}{ID: "art-a", Name: "ArtistA"}}},
+		},
+	}
+	gotCollab := selectBestRecording(withCollabRecs, models.Track{
+		Name:   "Collab Song",
+		Artist: []models.Artist{{Name: "ArtistA with 歌手B"}},
+	}, c)
+	if gotCollab == nil || gotCollab.ID != "primary-a-id" {
+		t.Fatalf("got %+v for 'with' collaboration preference, want primary-a-id", gotCollab)
+	}
 }
 
 func TestSelectBestRecordingHardening(t *testing.T) {

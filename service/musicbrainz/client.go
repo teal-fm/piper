@@ -474,26 +474,61 @@ func (s *Service) SearchArtistMBIDs(ctx context.Context, artistName string) ([]s
 
 	if len(ids) == 0 && ctx.Err() == nil {
 		target := cmp.Or(cleaned, rawName)
-		if parts := strings.Fields(target); len(parts) == 2 {
-			reversed := parts[1] + " " + parts[0]
-			revArtists, revErr := s.fetchArtistResults(ctx, reversed)
-			if revErr != nil {
-				return nil, revErr
-			}
-			// Guard 2-word swapping against spurious Western-name swaps by requiring either
-			// a hyphenated East Asian given name ("Yu-Ching") or a non-Latin canonical MB name.
-			hasHyphen := strings.Contains(parts[0], "-") || strings.Contains(parts[1], "-")
-			if !hasHyphen {
-				var filtered []ArtistSearchResult
-				for _, a := range revArtists {
-					_, hasNonLatin := classifyScriptLetters(a.Name)
-					if hasNonLatin {
-						filtered = append(filtered, a)
-					}
+		nonLatinPart, latinPart, isBilingual := s.cleaner.SplitBilingualArtist(target)
+
+		if !isBilingual {
+			if parts := strings.Fields(target); len(parts) == 2 {
+				reversed := parts[1] + " " + parts[0]
+				revArtists, revErr := s.fetchArtistResults(ctx, reversed)
+				if revErr != nil {
+					return nil, revErr
 				}
-				revArtists = filtered
+				// Guard 2-word swapping against spurious Western-name swaps by requiring either
+				// a hyphenated East Asian given name ("Yu-Ching") or a non-Latin canonical MB name.
+				hasHyphen := strings.Contains(parts[0], "-") || strings.Contains(parts[1], "-")
+				if !hasHyphen {
+					var filtered []ArtistSearchResult
+					for _, a := range revArtists {
+						_, hasNonLatin := classifyScriptLetters(a.Name)
+						if hasNonLatin {
+							filtered = append(filtered, a)
+						}
+					}
+					revArtists = filtered
+				}
+				ids = selectBestArtistMBIDs(revArtists, reversed, 3)
 			}
-			ids = selectBestArtistMBIDs(revArtists, reversed, 3)
+		}
+
+		if len(ids) == 0 && ctx.Err() == nil && isBilingual {
+			nonLatinArtists, nlErr := s.fetchArtistResults(ctx, nonLatinPart)
+			if nlErr != nil {
+				return nil, nlErr
+			}
+			nonLatinIDs := selectBestArtistMBIDs(nonLatinArtists, nonLatinPart, 3)
+
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			latinArtists, lErr := s.fetchArtistResults(ctx, latinPart)
+			if lErr != nil {
+				return nil, lErr
+			}
+			latinIDs := selectBestArtistMBIDs(latinArtists, latinPart, 3)
+
+			var common []string
+			for _, id := range nonLatinIDs {
+				if slices.Contains(latinIDs, id) {
+					common = append(common, id)
+				}
+			}
+			if len(common) > 0 {
+				ids = common
+			} else if len(nonLatinIDs) > 0 {
+				ids = nonLatinIDs
+			} else {
+				ids = latinIDs
+			}
 		}
 	}
 

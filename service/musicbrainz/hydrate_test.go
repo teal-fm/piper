@@ -1078,6 +1078,72 @@ func TestHydrateHardeningRegressions(t *testing.T) {
 			t.Fatalf("got ISRC=%q, want USAT21500555", got.ISRC)
 		}
 	})
+
+	t.Run("resolves YTM bilingual space-separated artist via disambiguated artist ID", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "api.deezer.com" {
+				return jsonResponse(http.StatusOK, `{"data":[]}`), nil
+			}
+			q := r.URL.Query().Get("query")
+			if r.URL.Path == "/ws/2/artist" {
+				switch {
+				case strings.Contains(q, `"宇宙人 Cosmos People"`):
+					return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+				case strings.Contains(q, `"宇宙人"`):
+					return jsonResponse(http.StatusOK, `{
+						"artists":[
+							{"id":"arid-jp","name":"宇宙人","score":100,"aliases":[{"name":"Uchuujin"}]},
+							{"id":"arid-tw","name":"宇宙人","score":100,"aliases":[{"name":"Cosmos People"}]}
+						]
+					}`), nil
+				case strings.Contains(q, `"Cosmos People"`):
+					return jsonResponse(http.StatusOK, `{
+						"artists":[
+							{"id":"arid-tw","name":"宇宙人","score":100,"aliases":[{"name":"Cosmos People"}]}
+						]
+					}`), nil
+				default:
+					return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+				}
+			}
+			if r.URL.Path == "/ws/2/recording" {
+				if strings.Contains(q, "arid:arid-tw") && strings.Contains(q, `recording:"一起去跑步"`) {
+					return jsonResponse(http.StatusOK, `{
+						"recordings":[{
+							"id":"rec-cosmos-tw",
+							"title":"一起去跑步",
+							"score":100,
+							"length":240000,
+							"isrcs":["TWX000000001"],
+							"artist-credit":[{"name":"宇宙人","artist":{"id":"arid-tw","name":"宇宙人"}}],
+							"releases":[{"id":"rel-tw","title":"地球漫步","status":"Official","release-group":{"id":"rg-tw","title":"地球漫步","primary-type":"Album"}}]
+						}]
+					}`), nil
+				}
+				if strings.Contains(q, "arid:arid-jp") {
+					t.Errorf("should disambiguate arid-tw via Cosmos People alias before querying arid-jp")
+				}
+				return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[],"releases":[]}`), nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:           "一起去跑步",
+			Album:          "地球漫步",
+			ServiceBaseUrl: "https://music.youtube.com",
+			Artist:         []models.Artist{{Name: "宇宙人 Cosmos People"}},
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != "rec-cosmos-tw" {
+			t.Fatalf("got RecordingMBID=%v, want rec-cosmos-tw", got.RecordingMBID)
+		}
+		if len(got.Artist) == 0 || got.Artist[0].Name != "宇宙人" {
+			t.Fatalf("got Artist=%+v, want 宇宙人", got.Artist)
+		}
+	})
 }
 
 func TestHydrateTrackNoReleaseFallback(t *testing.T) {

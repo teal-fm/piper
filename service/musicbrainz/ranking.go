@@ -438,9 +438,18 @@ func selectBestRecording(recordings []Recording, track models.Track, cleaner *Me
 			}
 		}
 		if cleaner != nil {
+			bilingualTarget := a.Name
 			if ca, changed := cleaner.CleanArtist(a.Name); changed {
+				bilingualTarget = ca
 				if norm := normalizeTitleForMatch(ca); norm != "" && !slices.Contains(inputArtists, norm) {
 					inputArtists = append(inputArtists, norm)
+				}
+			}
+			if nl, lat, ok := cleaner.SplitBilingualArtist(bilingualTarget); ok {
+				for _, part := range []string{nl, lat} {
+					if norm := normalizeTitleForMatch(part); norm != "" && !slices.Contains(inputArtists, norm) {
+						inputArtists = append(inputArtists, norm)
+					}
 				}
 			}
 		}

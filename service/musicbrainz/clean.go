@@ -526,3 +526,92 @@ func (mc *MetadataCleaner) CleanArtist(text string) (string, bool) {
 
 	return strings.TrimSpace(text), changed
 }
+
+// SplitBilingualArtist splits space-separated bilingual artist names formatted by
+// streaming services (e.g. "宇宙人 Cosmos People" or "Cosmos People 宇宙人") into
+// their non-Latin and Latin components when there is a single script transition.
+func (mc *MetadataCleaner) SplitBilingualArtist(text string) (nonLatinPart, latinPart string, ok bool) {
+	trimmed := strings.TrimSpace(mc.StripArtistTopicSuffix(text))
+	if trimmed == "" || strings.ContainsAny(trimmed, ",;、/&+＋×") {
+		return "", "", false
+	}
+	words := strings.Fields(trimmed)
+	if len(words) < 2 {
+		return "", "", false
+	}
+
+	type wordScript uint8
+	const (
+		scriptNeutral wordScript = iota
+		scriptLatin
+		scriptNonLatin
+	)
+
+	var transitions int
+	var prevScript wordScript
+	var firstRightIdx int
+	var firstSide wordScript
+	for i, w := range words {
+		if w == "x" {
+			return "", "", false
+		}
+		switch strings.TrimRight(strings.ToLower(w), ".") {
+		case "feat", "ft", "featuring", "loves", "with", "and", "vs":
+			return "", "", false
+		}
+		hasLatin, hasNonLatin := classifyScriptLetters(w)
+		if hasLatin && hasNonLatin {
+			return "", "", false
+		}
+		cur := scriptNeutral
+		if hasLatin {
+			cur = scriptLatin
+		} else if hasNonLatin {
+			cur = scriptNonLatin
+		}
+		if cur == scriptNeutral {
+			return "", "", false
+		}
+		if prevScript == scriptNeutral {
+			prevScript = cur
+			firstSide = cur
+		} else if cur != prevScript {
+			transitions++
+			if transitions > 1 {
+				return "", "", false
+			}
+			prevScript = cur
+			firstRightIdx = i
+		}
+	}
+
+	if transitions != 1 {
+		return "", "", false
+	}
+
+	left := strings.Join(words[:firstRightIdx], " ")
+	right := strings.Join(words[firstRightIdx:], " ")
+	if firstSide == scriptNonLatin {
+		nonLatinPart, latinPart = left, right
+	} else {
+		latinPart, nonLatinPart = left, right
+	}
+
+	latinLetters := 0
+	for _, r := range latinPart {
+		if unicode.Is(unicode.Latin, r) {
+			latinLetters++
+		}
+	}
+	nonLatinLetters := 0
+	for _, r := range nonLatinPart {
+		if unicode.IsLetter(r) && !unicode.Is(unicode.Latin, r) {
+			nonLatinLetters++
+		}
+	}
+	// Require at least 3 Latin letters so short prefixes like "DJ 松永" are not split.
+	if latinLetters < 3 || nonLatinLetters < 1 {
+		return "", "", false
+	}
+	return nonLatinPart, latinPart, true
+}
