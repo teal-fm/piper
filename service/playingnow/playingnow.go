@@ -83,7 +83,9 @@ func (p *Service) PublishPlayingNowWithCID(ctx context.Context, userID int64, tr
 	}
 
 	if p.mb != nil && track.RecordingMBID == nil {
-		hydratedTrack, err := musicbrainz.HydrateTrack(p.mb, *track)
+		hydrateCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		hydratedTrack, err := musicbrainz.HydrateTrackContext(hydrateCtx, p.mb, *track)
+		cancel()
 		if err != nil {
 			p.logger.Printf("User %d: Error hydrating track '%s' with MusicBrainz: %v", userID, track.Name, err)
 		} else {
@@ -120,7 +122,11 @@ func (p *Service) PublishPlayingNowWithCID(ctx context.Context, userID int64, tr
 		swapCid = swapRecord.Cid
 	}
 
-	p.logger.Printf("Publishing playing now status for user %d (DID: %s): %s - %s", userID, did, track.Artist[0].Name, track.Name)
+	artistName := ""
+	if len(track.Artist) > 0 {
+		artistName = track.Artist[0].Name
+	}
+	p.logger.Printf("Publishing playing now status for user %d (DID: %s): %s - %s", userID, did, artistName, track.Name)
 
 	// Create the record input
 	input := comatproto.RepoPutRecord_Input{

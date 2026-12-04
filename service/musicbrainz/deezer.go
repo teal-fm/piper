@@ -2,17 +2,28 @@ package musicbrainz
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
-	"unicode"
 )
 
+type deezerAPIError struct {
+	Type    string `json:"type"`
+	Message string `json:"message"`
+	Code    int    `json:"code"`
+}
+
+func (e *deezerAPIError) err() error {
+	if e == nil {
+		return nil
+	}
+	return fmt.Errorf("Deezer API error (%s, code %d): %s", e.Type, e.Code, e.Message)
+}
+
 type deezerSearchResponse struct {
-	Data []deezerSearchTrack `json:"data"`
+	Data  []deezerSearchTrack `json:"data"`
+	Error *deezerAPIError     `json:"error,omitempty"`
 }
 
 type deezerSearchTrack struct {
@@ -25,8 +36,9 @@ type deezerSearchTrack struct {
 }
 
 type deezerTrackDetail struct {
-	ID   int64  `json:"id"`
-	ISRC string `json:"isrc"`
+	ID    int64           `json:"id"`
+	ISRC  string          `json:"isrc"`
+	Error *deezerAPIError `json:"error,omitempty"`
 }
 
 func (s *Service) fetchDeezerJSON(ctx context.Context, endpoint string, out any) error {
@@ -39,42 +51,12 @@ func (s *Service) fetchDeezerJSON(ctx context.Context, endpoint string, out any)
 	if err != nil {
 		return err
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("Deezer API request to %s returned status %d", endpoint, resp.StatusCode)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("failed to decode Deezer response from %s: %w", endpoint, err)
-	}
-	return nil
-}
-
-func classifyScriptLetters(s string) (hasLatin, hasNonLatin bool) {
-	for _, r := range s {
-		if unicode.Is(unicode.Latin, r) {
-			hasLatin = true
-		} else if unicode.IsLetter(r) {
-			hasNonLatin = true
-		}
-		if hasLatin && hasNonLatin {
-			return hasLatin, hasNonLatin
-		}
-	}
-	return hasLatin, hasNonLatin
+	return decodeBoundedJSON(resp, endpoint, "Deezer", out)
 }
 
 func stripDualScriptTrailingParen(s string) (string, bool) {
-	s = strings.TrimSpace(s)
-	if !strings.HasSuffix(s, ")") {
-		return "", false
-	}
-	openIdx := strings.LastIndex(s, "(")
-	if openIdx <= 0 {
-		return "", false
-	}
-	prefix := strings.TrimSpace(s[:openIdx])
-	inner := strings.TrimSpace(s[openIdx+1 : len(s)-1])
-	if prefix == "" || inner == "" {
+	prefix, inner, ok := splitTrailingParenPair(s)
+	if !ok {
 		return "", false
 	}
 
@@ -99,24 +81,34 @@ func (s *Service) matchesDeezerCandidate(item deezerSearchTrack, trackName, arti
 	cleanedTrack, _ := s.cleaner.CleanRecording(trackName)
 	cleanedTrackNorm := normalizeTitleForMatch(cleanedTrack)
 
-	requestedVariants := unwantedVariantRegexp.FindAllString(trackNorm, -1)
-	if len(requestedVariants) == 0 && unwantedVariantRegexp.MatchString(itemTitleNorm) {
+	requestedVariants := extractNormalizedVariants(trackNorm)
+	itemVariants := extractNormalizedVariants(itemTitleNorm)
+	if len(requestedVariants) == 0 && len(itemVariants) > 0 {
+		return false
+	}
+	if len(requestedVariants) > 0 && !containsAllVariants(itemVariants, requestedVariants) {
 		return false
 	}
 
-	var dualItemNorm, dualTrackNorm string
-	if stripped, ok := stripDualScriptTrailingParen(item.Title); ok {
-		dualItemNorm = normalizeTitleForMatch(stripped)
+	titleForms := func(raw string) (dual, trailingNative string) {
+		if stripped, ok := stripDualScriptTrailingParen(raw); ok {
+			dual = normalizeTitleForMatch(stripped)
+		}
+		if native, ok := s.cleaner.ExtractTrailingNativeTitle(raw); ok {
+			trailingNative = normalizeTitleForMatch(native)
+		}
+		return dual, trailingNative
 	}
-	if stripped, ok := stripDualScriptTrailingParen(trackName); ok {
-		dualTrackNorm = normalizeTitleForMatch(stripped)
-	}
+	dualItemNorm, nativeItemNorm := titleForms(item.Title)
+	dualTrackNorm, nativeTrackNorm := titleForms(trackName)
 
 	titleMatches := itemTitleNorm != "" && (itemTitleNorm == trackNorm ||
 		(cleanedTrackNorm != "" && itemTitleNorm == cleanedTrackNorm) ||
 		(cleanedItemTitleNorm != "" && (cleanedItemTitleNorm == trackNorm || cleanedItemTitleNorm == cleanedTrackNorm)) ||
 		(dualItemNorm != "" && (dualItemNorm == trackNorm || (cleanedTrackNorm != "" && dualItemNorm == cleanedTrackNorm))) ||
-		(dualTrackNorm != "" && (itemTitleNorm == dualTrackNorm || cleanedItemTitleNorm == dualTrackNorm)))
+		(dualTrackNorm != "" && (itemTitleNorm == dualTrackNorm || cleanedItemTitleNorm == dualTrackNorm)) ||
+		(nativeTrackNorm != "" && (itemTitleNorm == nativeTrackNorm || cleanedItemTitleNorm == nativeTrackNorm)) ||
+		(nativeItemNorm != "" && (nativeItemNorm == trackNorm || nativeItemNorm == cleanedTrackNorm)))
 	if !titleMatches {
 		return false
 	}
@@ -138,22 +130,16 @@ func (s *Service) matchesDeezerCandidate(item deezerSearchTrack, trackName, arti
 		return false
 	}
 
-	if durationMs > 0 && item.Duration > 0 {
-		diff := durationMs - item.Duration*1000
-		if diff < 0 {
-			diff = -diff
-		}
-		if diff > 30000 {
-			return false
-		}
+	if diff, ok := durationDiffMs(durationMs, item.Duration*1000); ok && diff > 30000 {
+		return false
 	}
 
 	return true
 }
 
 // LookupDeezerISRC searches Deezer for an exact verified track+artist match and
-// returns its ISRC for cross-referencing in MusicBrainz. Results (including misses)
-// are cached in memory.
+// returns its ISRC for cross-referencing in MusicBrainz. Results (including confirmed
+// empty misses, but never API/quota errors) are cached in memory.
 func (s *Service) LookupDeezerISRC(ctx context.Context, trackName, artistName string, durationMs int64) (string, error) {
 	trackName = strings.TrimSpace(trackName)
 	artistName = strings.TrimSpace(artistName)
@@ -161,8 +147,13 @@ func (s *Service) LookupDeezerISRC(ctx context.Context, trackName, artistName st
 		return "", nil
 	}
 
-	cacheKey := "deezer:" + normalizeTitleForMatch(artistName) + "\x00" + normalizeTitleForMatch(trackName)
-	if cached, found := s.getArtistCacheEntry(cacheKey); found {
+	durationSec := durationMs / 1000
+	if durationSec < 0 {
+		durationSec = 0
+	}
+	cacheKey := fmt.Sprintf("deezer:%s\x00%s\x00%d",
+		normalizeTitleForMatch(artistName), normalizeTitleForMatch(trackName), durationSec)
+	if cached, found := s.deezerISRCCache.get(cacheKey); found {
 		return cached, nil
 	}
 
@@ -184,6 +175,9 @@ func (s *Service) LookupDeezerISRC(ctx context.Context, trackName, artistName st
 		if err := s.fetchDeezerJSON(ctx, endpoint, &res); err != nil {
 			return "", err
 		}
+		if err := res.Error.err(); err != nil {
+			return "", err
+		}
 		for _, item := range res.Data {
 			if s.matchesDeezerCandidate(item, trackName, artistName, cleanedArtist, durationMs) {
 				matchedID = item.ID
@@ -196,7 +190,7 @@ func (s *Service) LookupDeezerISRC(ctx context.Context, trackName, artistName st
 	}
 
 	if matchedID == 0 {
-		s.setArtistCacheEntry(cacheKey, "")
+		s.deezerISRCCache.set(cacheKey, "")
 		return "", nil
 	}
 
@@ -205,8 +199,11 @@ func (s *Service) LookupDeezerISRC(ctx context.Context, trackName, artistName st
 	if err := s.fetchDeezerJSON(ctx, detailEndpoint, &detail); err != nil {
 		return "", err
 	}
+	if err := detail.Error.err(); err != nil {
+		return "", err
+	}
 
 	isrc := strings.TrimSpace(detail.ISRC)
-	s.setArtistCacheEntry(cacheKey, isrc)
+	s.deezerISRCCache.set(cacheKey, isrc)
 	return isrc, nil
 }

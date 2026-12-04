@@ -273,7 +273,7 @@ func chineseToPinyin(s string) string {
 	return strings.Join(syllables, " ")
 }
 
-func normalizePhonetic(s string) string {
+func cleanLatinChars(s string, foldPhonetic bool) string {
 	decomposed := norm.NFD.String(s)
 	var raw strings.Builder
 	raw.Grow(len(decomposed))
@@ -292,12 +292,16 @@ func normalizePhonetic(s string) string {
 				r += 'a' - 'A'
 			}
 			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-				if r == 'l' {
+				if foldPhonetic && r == 'l' {
 					r = 'r'
 				}
 				raw.WriteRune(r)
 			}
 		}
+	}
+
+	if !foldPhonetic {
+		return raw.String()
 	}
 
 	str := strings.ReplaceAll(raw.String(), "ou", "o")
@@ -313,6 +317,14 @@ func normalizePhonetic(s string) string {
 		prev = c
 	}
 	return out.String()
+}
+
+func normalizeLatinStrict(s string) string {
+	return cleanLatinChars(s, false)
+}
+
+func normalizePhonetic(s string) string {
+	return cleanLatinChars(s, true)
 }
 
 func extractDigits(s string) string {
@@ -365,39 +377,55 @@ func phoneticSimilarity(a, b string) float64 {
 	return 1.0 - float64(levenshtein(a, b))/float64(maxLen)
 }
 
-func candidatePhoneticTitles(title string, cleaner *MetadataCleaner) []string {
+type phoneticCandidate struct {
+	phonetic string
+	strict   string
+}
+
+func cleanTitleVariant(title string, cleaner *MetadataCleaner, isRelease bool) (string, bool) {
+	if cleaner == nil {
+		return title, false
+	}
+	if isRelease {
+		return cleaner.CleanRelease(title)
+	}
+	return cleaner.CleanRecording(title)
+}
+
+func candidatePhoneticTitles(title string, cleaner *MetadataCleaner, isRelease bool) []phoneticCandidate {
 	variants := []string{title}
-	if cleaner != nil {
-		if cleaned, changed := cleaner.CleanRecording(title); changed && cleaned != "" {
-			variants = append(variants, cleaned)
-		}
+	if cleaned, changed := cleanTitleVariant(title, cleaner, isRelease); changed && cleaned != "" {
+		variants = append(variants, cleaned)
 	}
 
-	out := make([]string, 0, len(variants)*3)
+	out := make([]phoneticCandidate, 0, len(variants)*3)
 	for _, v := range variants {
 		if norm := normalizePhonetic(v); norm != "" {
-			out = append(out, norm)
+			out = append(out, phoneticCandidate{
+				phonetic: norm,
+				strict:   normalizeLatinStrict(v),
+			})
 		}
 		if hasKana(v) {
 			if norm := normalizePhonetic(japaneseToRomaji(v)); norm != "" {
-				out = append(out, norm)
+				out = append(out, phoneticCandidate{phonetic: norm})
 			}
 		} else if hasCJK(v) {
 			if norm := normalizePhonetic(chineseToPinyin(v)); norm != "" {
-				out = append(out, norm)
+				out = append(out, phoneticCandidate{phonetic: norm})
 			}
 			if norm := normalizePhonetic(japaneseToRomaji(v)); norm != "" {
-				out = append(out, norm)
+				out = append(out, phoneticCandidate{phonetic: norm})
 			}
 		}
 		if hasHangul(v) {
 			if norm := normalizePhonetic(hangulToRomaja(v)); norm != "" {
-				out = append(out, norm)
+				out = append(out, phoneticCandidate{phonetic: norm})
 			}
 		}
 		if hasCyrillic(v) {
 			if norm := normalizePhonetic(cyrillicToLatin(v)); norm != "" {
-				out = append(out, norm)
+				out = append(out, phoneticCandidate{phonetic: norm})
 			}
 		}
 	}
@@ -406,43 +434,42 @@ func candidatePhoneticTitles(title string, cleaner *MetadataCleaner) []string {
 
 type phoneticQuery struct {
 	text         string
+	strict       string
 	nonLatinOnly bool
 }
 
-func buildPhoneticQueries(query string, cleaner *MetadataCleaner) []phoneticQuery {
+func buildPhoneticQueries(query string, cleaner *MetadataCleaner, isRelease bool) []phoneticQuery {
 	queryNorm := normalizePhonetic(query)
-	cleanedQuery := query
-	if cleaner != nil {
-		cleanedQuery, _ = cleaner.CleanRecording(query)
-	}
+	queryStrict := normalizeLatinStrict(query)
+	cleanedQuery, _ := cleanTitleVariant(query, cleaner, isRelease)
 	cleanedQueryNorm := normalizePhonetic(cleanedQuery)
+	cleanedQueryStrict := normalizeLatinStrict(cleanedQuery)
 
 	queries := make([]phoneticQuery, 0, 3)
 	if len(queryNorm) >= 3 {
-		queries = append(queries, phoneticQuery{text: queryNorm})
+		queries = append(queries, phoneticQuery{text: queryNorm, strict: queryStrict})
 	}
-	if len(cleanedQueryNorm) >= 3 && cleanedQueryNorm != queryNorm {
-		queries = append(queries, phoneticQuery{text: cleanedQueryNorm})
+	if len(cleanedQueryNorm) >= 3 && (cleanedQueryNorm != queryNorm || cleanedQueryStrict != queryStrict) {
+		queries = append(queries, phoneticQuery{text: cleanedQueryNorm, strict: cleanedQueryStrict})
 	}
-	trimmedCleaned := strings.TrimSpace(cleanedQuery)
-	if strings.HasSuffix(trimmedCleaned, ")") {
-		if openIdx := strings.LastIndex(trimmedCleaned, "("); openIdx > 0 {
-			prefix := strings.TrimSpace(trimmedCleaned[:openIdx])
-			inner := strings.TrimSpace(trimmedCleaned[openIdx+1 : len(trimmedCleaned)-1])
-			if !unwantedVariantRegexp.MatchString(normalizeTitleForMatch(inner)) {
-				if prefixNorm := normalizePhonetic(prefix); len(prefixNorm) >= 4 &&
-					prefixNorm != queryNorm && prefixNorm != cleanedQueryNorm {
-					queries = append(queries, phoneticQuery{text: prefixNorm, nonLatinOnly: true})
-				}
+	if prefix, inner, ok := splitTrailingParenPair(cleanedQuery); ok {
+		if !unwantedVariantRegexp.MatchString(normalizeTitleForMatch(inner)) {
+			if prefixNorm := normalizePhonetic(prefix); len(prefixNorm) >= 4 &&
+				prefixNorm != queryNorm && prefixNorm != cleanedQueryNorm {
+				queries = append(queries, phoneticQuery{
+					text:         prefixNorm,
+					strict:       normalizeLatinStrict(prefix),
+					nonLatinOnly: true,
+				})
 			}
 		}
 	}
 	return queries
 }
 
-func scorePhoneticTitleMatch(queries []phoneticQuery, candidate string, cleaner *MetadataCleaner) (sim float64, threshold float64) {
+func scorePhoneticTitleMatch(queries []phoneticQuery, candidate string, cleaner *MetadataCleaner, isRelease bool) (sim float64, threshold float64) {
 	candIsNonLatin := hasPhoneticNonLatin(candidate)
-	candTitles := candidatePhoneticTitles(candidate, cleaner)
+	candTitles := candidatePhoneticTitles(candidate, cleaner, isRelease)
 	threshold = 0.78
 	for _, q := range queries {
 		if q.nonLatinOnly && !candIsNonLatin {
@@ -454,17 +481,17 @@ func scorePhoneticTitleMatch(queries []phoneticQuery, candidate string, cleaner 
 			qThresh = 0.85
 		}
 		for _, ct := range candTitles {
-			if ctDigits := extractDigits(ct); qDigits != "" && ctDigits != "" && qDigits != ctDigits {
+			if qDigits != extractDigits(ct.phonetic) {
 				continue
 			}
 			if !candIsNonLatin {
-				if q.text == ct && 1.0 > sim {
+				if q.strict != "" && q.strict == ct.strict && 1.0 > sim {
 					sim = 1.0
 					threshold = 1.0
 				}
 				continue
 			}
-			s := phoneticSimilarity(q.text, ct)
+			s := phoneticSimilarity(q.text, ct.phonetic)
 			if s >= qThresh && s > sim {
 				sim = s
 				threshold = qThresh
@@ -475,11 +502,23 @@ func scorePhoneticTitleMatch(queries []phoneticQuery, candidate string, cleaner 
 }
 
 func matchTitlePhonetically(query, candidate string, cleaner *MetadataCleaner) float64 {
-	queries := buildPhoneticQueries(query, cleaner)
+	queries := buildPhoneticQueries(query, cleaner, false)
 	if len(queries) == 0 {
 		return 0
 	}
-	sim, threshold := scorePhoneticTitleMatch(queries, candidate, cleaner)
+	sim, threshold := scorePhoneticTitleMatch(queries, candidate, cleaner, false)
+	if sim < threshold {
+		return 0
+	}
+	return sim
+}
+
+func matchReleasePhonetically(query, candidate string, cleaner *MetadataCleaner) float64 {
+	queries := buildPhoneticQueries(query, cleaner, true)
+	if len(queries) == 0 {
+		return 0
+	}
+	sim, threshold := scorePhoneticTitleMatch(queries, candidate, cleaner, true)
 	if sim < threshold {
 		return 0
 	}
@@ -491,7 +530,7 @@ func matchRecordingPhonetically(recordings []Recording, track models.Track, clea
 		return nil
 	}
 
-	queries := buildPhoneticQueries(track.Name, cleaner)
+	queries := buildPhoneticQueries(track.Name, cleaner, false)
 	if len(queries) == 0 {
 		return nil
 	}
@@ -500,9 +539,13 @@ func matchRecordingPhonetically(recordings []Recording, track models.Track, clea
 	requestedVariants := unwantedVariantRegexp.FindAllString(inputNorm, -1)
 	inputHasVideo := videoWordRegexp.MatchString(inputNorm)
 
-	bestIdx := -1
-	bestSim := 0.0
-	bestTieScore := -1
+	type scoredCandidate struct {
+		idx      int
+		sim      float64
+		tieScore int
+	}
+	var candidates []scoredCandidate
+	maxSim := 0.0
 
 	for i := range recordings {
 		r := &recordings[i]
@@ -516,17 +559,12 @@ func matchRecordingPhonetically(recordings []Recording, track models.Track, clea
 			continue
 		}
 
-		if track.DurationMs > 0 && r.Length > 0 {
-			diff := track.DurationMs - int64(r.Length)
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff > 30000 {
-				continue
-			}
+		diff, hasDuration := durationDiffMs(track.DurationMs, int64(r.Length))
+		if hasDuration && diff > 30000 {
+			continue
 		}
 
-		sim, threshold := scorePhoneticTitleMatch(queries, r.Title, cleaner)
+		sim, threshold := scorePhoneticTitleMatch(queries, r.Title, cleaner, false)
 		if sim < threshold {
 			continue
 		}
@@ -541,11 +579,7 @@ func matchRecordingPhonetically(recordings []Recording, track models.Track, clea
 		if len(r.ISRCs) > 0 {
 			tieScore += 10
 		}
-		if track.DurationMs > 0 && r.Length > 0 {
-			diff := track.DurationMs - int64(r.Length)
-			if diff < 0 {
-				diff = -diff
-			}
+		if hasDuration {
 			if diff <= 3000 {
 				tieScore += 15
 			} else if diff <= 10000 {
@@ -553,16 +587,28 @@ func matchRecordingPhonetically(recordings []Recording, track models.Track, clea
 			}
 		}
 
-		if bestIdx == -1 || sim > bestSim+0.02 || (sim >= bestSim-0.02 && tieScore > bestTieScore) {
-			bestIdx = i
-			bestSim = sim
-			bestTieScore = tieScore
+		if sim > maxSim {
+			maxSim = sim
+		}
+		candidates = append(candidates, scoredCandidate{idx: i, sim: sim, tieScore: tieScore})
+	}
+
+	if len(candidates) == 0 {
+		return nil
+	}
+
+	best := candidates[0]
+	found := false
+	for _, c := range candidates {
+		if c.sim < maxSim-0.02 {
+			continue
+		}
+		if !found || c.tieScore > best.tieScore || (c.tieScore == best.tieScore && c.sim > best.sim) {
+			best = c
+			found = true
 		}
 	}
 
-	if bestIdx == -1 {
-		return nil
-	}
-	best := recordings[bestIdx]
-	return &best
+	res := recordings[best.idx]
+	return &res
 }

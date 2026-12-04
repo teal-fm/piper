@@ -368,6 +368,15 @@ func apiTrackHistory(spotifyService *spotify.Service) http.HandlerFunc {
 	}
 }
 
+func clampQueryParam(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	runes := []rune(s)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return s
+}
+
 func apiMusicBrainzSearch(mbService *musicbrainz.Service) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if mbService == nil {
@@ -376,9 +385,9 @@ func apiMusicBrainzSearch(mbService *musicbrainz.Service) http.HandlerFunc {
 		}
 
 		params := musicbrainz.SearchParams{
-			Track:   r.URL.Query().Get("track"),
-			Artist:  r.URL.Query().Get("artist"),
-			Release: r.URL.Query().Get("release"),
+			Track:   clampQueryParam(r.URL.Query().Get("track"), 256),
+			Artist:  clampQueryParam(r.URL.Query().Get("artist"), 256),
+			Release: clampQueryParam(r.URL.Query().Get("release"), 256),
 		}
 
 		if params.Track == "" && params.Artist == "" && params.Release == "" {
@@ -797,7 +806,11 @@ func apiSubmitListensHandler(database *db.DB, atprotoService *atprotoauth.AuthSe
 			// For 'playing_now' type, publish to PDS as actor status
 			// (PublishPlayingNow hydrates with MusicBrainz internally)
 			if submission.ListenType == "playing_now" {
-				log.Printf("Received playing_now listen for user %d: %s - %s", userID, track.Artist[0].Name, track.Name)
+				artistName := ""
+				if len(track.Artist) > 0 {
+					artistName = track.Artist[0].Name
+				}
+				log.Printf("Received playing_now listen for user %d: %s - %s", userID, artistName, track.Name)
 
 				if user.ATProtoDID != nil && playingNowService != nil {
 					if err := playingNowService.PublishPlayingNow(r.Context(), userID, &track); err != nil {
@@ -870,6 +883,8 @@ func hydrateAndSubmitListens(database *db.DB, atprotoService *atprotoauth.AuthSe
 	hydrateAndSubmitTracks(database, atprotoService, mbService, userID, db.SourceListenBrainz, listens)
 }
 
+var backgroundHydrateSem = make(chan struct{}, 2)
+
 // hydrateAndSubmitTracks hydrates and publishes listens from any source that
 // stores tracks before they are sent to the PDS.
 func hydrateAndSubmitTracks(database *db.DB, atprotoService *atprotoauth.AuthService, mbService *musicbrainz.Service, userID int64, source db.TrackSource, listens []savedListen) {
@@ -880,14 +895,20 @@ func hydrateAndSubmitTracks(database *db.DB, atprotoService *atprotoauth.AuthSer
 		track := saved.track
 
 		if mbService != nil && track.RecordingMBID == nil {
-			hydratedTrack, err := musicbrainz.HydrateTrack(mbService, track)
-			if err != nil {
-				log.Printf("hydrateAndSubmitTracks: Could not hydrate track with MusicBrainz for user %d: %v (continuing with original data)", userID, err)
-			} else if hydratedTrack != nil {
-				track = *hydratedTrack
-				if err := database.UpdateTrack(saved.trackID, source, &track); err != nil {
-					log.Printf("hydrateAndSubmitTracks: Error updating hydrated track for user %d: %v", userID, err)
+			select {
+			case backgroundHydrateSem <- struct{}{}:
+				hydratedTrack, err := musicbrainz.HydrateTrackContext(ctx, mbService, track)
+				<-backgroundHydrateSem
+				if err != nil {
+					log.Printf("hydrateAndSubmitTracks: Could not hydrate track with MusicBrainz for user %d: %v (continuing with original data)", userID, err)
+				} else if hydratedTrack != nil {
+					track = *hydratedTrack
+					if err := database.UpdateTrack(saved.trackID, source, &track); err != nil {
+						log.Printf("hydrateAndSubmitTracks: Error updating hydrated track for user %d: %v", userID, err)
+					}
 				}
+			case <-ctx.Done():
+				return
 			}
 		}
 

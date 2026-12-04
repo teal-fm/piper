@@ -3,7 +3,7 @@ package musicbrainz
 import "testing"
 
 func TestStripTrailingRomanization(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 
 	tests := []struct {
 		name     string
@@ -59,6 +59,30 @@ func TestStripTrailingRomanization(t *testing.T) {
 			want:     "死神 - しのび",
 			wantDone: false,
 		},
+		{
+			name:     "music video not stripped",
+			input:    "死神 - Music Video",
+			want:     "死神 - Music Video",
+			wantDone: false,
+		},
+		{
+			name:     "sped up not stripped",
+			input:    "死神 - Sped Up",
+			want:     "死神 - Sped Up",
+			wantDone: false,
+		},
+		{
+			name:     "live at budokan not stripped",
+			input:    "死神 - Live at Budokan",
+			want:     "死神 - Live at Budokan",
+			wantDone: false,
+		},
+		{
+			name:     "taylors version with curly apostrophe not stripped",
+			input:    "死神 - Taylor’s Version",
+			want:     "死神 - Taylor’s Version",
+			wantDone: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -72,7 +96,7 @@ func TestStripTrailingRomanization(t *testing.T) {
 }
 
 func TestCleanRecording(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 
 	tests := []struct {
 		name     string
@@ -164,6 +188,30 @@ func TestCleanRecording(t *testing.T) {
 			want:     "夜に駆ける（英語）",
 			wantDone: false,
 		},
+		{
+			name:     "strips stacked feature and remaster suffixes",
+			input:    "Song Title (feat. Guest) (2023 Remaster)",
+			want:     "Song Title",
+			wantDone: true,
+		},
+		{
+			name:     "strips stacked acoustic and remaster suffixes",
+			input:    "Song (Acoustic) [2024 Remaster]",
+			want:     "Song",
+			wantDone: true,
+		},
+		{
+			name:     "does not match ver inside Never",
+			input:    "Song (Never)",
+			want:     "Song (Never)",
+			wantDone: false,
+		},
+		{
+			name:     "does not match live inside Alive",
+			input:    "Song (Alive)",
+			want:     "Song (Alive)",
+			wantDone: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -177,7 +225,7 @@ func TestCleanRecording(t *testing.T) {
 }
 
 func TestCleanRelease(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 
 	tests := []struct {
 		name     string
@@ -239,6 +287,24 @@ func TestCleanRelease(t *testing.T) {
 			want:     "Greatest Album (Re-Recorded)",
 			wantDone: false,
 		},
+		{
+			name:     "preserves live with UTF-8 em dash boundary",
+			input:    "Album (Live—Tokyo)",
+			want:     "Album (Live—Tokyo)",
+			wantDone: false,
+		},
+		{
+			name:     "preserves live after earlier substring match",
+			input:    "Album (Deliverance Live Edition)",
+			want:     "Album (Deliverance Live Edition)",
+			wantDone: false,
+		},
+		{
+			name:     "does not match disc inside Discourse",
+			input:    "Album (Discourse)",
+			want:     "Album (Discourse)",
+			wantDone: false,
+		},
 	}
 
 	for _, tt := range tests {
@@ -252,7 +318,7 @@ func TestCleanRelease(t *testing.T) {
 }
 
 func TestStripTrailingLatinParen(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 	tests := []struct {
 		name     string
 		input    string
@@ -263,6 +329,7 @@ func TestStripTrailingLatinParen(t *testing.T) {
 		{name: "japanese with english paren", input: "夜に駆ける (Racing into the Night)", want: "夜に駆ける", wantDone: true},
 		{name: "pure latin paren unchanged", input: "7 Minutes in Heaven (Atavan Halen)", want: "7 Minutes in Heaven (Atavan Halen)", wantDone: false},
 		{name: "cjk with guff paren unchanged", input: "死神 (Remix)", want: "死神 (Remix)", wantDone: false},
+		{name: "cjk with live location paren unchanged", input: "봄날 (Live at Seoul)", want: "봄날 (Live at Seoul)", wantDone: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -275,7 +342,7 @@ func TestStripTrailingLatinParen(t *testing.T) {
 }
 
 func TestCleanArtist(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 	tests := []struct {
 		name     string
 		input    string
@@ -297,7 +364,7 @@ func TestCleanArtist(t *testing.T) {
 }
 
 func TestExtractTrailingNativeTitle(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 	tests := []struct {
 		name     string
 		input    string

@@ -476,11 +476,15 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 			HasStamped: true,
 		}
 
-		hydratedTrack, err := musicbrainz.HydrateTrack(l.musicBrainzService, baseTrack)
-		if err != nil {
-			l.logger.Printf("error hydrating track for user %s: %s - %s: %v", username, track.Artist.Text, track.Name, err)
-			// we can use the track without MBIDs, it's still valid
-			hydratedTrack = &baseTrack
+		hydratedTrack := &baseTrack
+		if l.musicBrainzService != nil {
+			var err error
+			hydratedTrack, err = musicbrainz.HydrateTrackContext(ctx, l.musicBrainzService, baseTrack)
+			if err != nil {
+				l.logger.Printf("error hydrating track for user %s: %s - %s: %v", username, track.Artist.Text, track.Name, err)
+				// we can use the track without MBIDs, it's still valid
+				hydratedTrack = &baseTrack
+			}
 		}
 		_, err = l.db.SaveTrack(user.ID, db.SourceLastfm, hydratedTrack)
 		if err != nil {

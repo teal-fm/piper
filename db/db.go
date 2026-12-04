@@ -106,6 +106,7 @@ func (db *DB) Initialize() error {
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		user_id INTEGER NOT NULL,
 		name TEXT NOT NULL,
+		submitted_name TEXT,
 		recording_mbid TEXT, -- Added
 		artist TEXT NOT NULL, -- should be JSONB in PostgreSQL if we ever switch
 		album TEXT NOT NULL,
@@ -212,6 +213,10 @@ func (db *DB) Initialize() error {
 		return err
 	}
 	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_tracks_source_identity ON tracks(user_id, source, source_identity) WHERE source_identity IS NOT NULL`); err != nil {
+		return err
+	}
+	_, err = db.Exec(`ALTER TABLE tracks ADD COLUMN submitted_name TEXT`)
+	if err != nil && err.Error() != "duplicate column name: submitted_name" {
 		return err
 	}
 
@@ -534,10 +539,10 @@ func (db *DB) saveTrack(userID int64, source TrackSource, track *models.Track, s
 	}
 	defer tx.Rollback()
 	err = tx.QueryRow(`
-	INSERT INTO tracks (user_id, name, recording_mbid, artist, album, release_mbid, url, timestamp, duration_ms, progress_ms, service_base_url, isrc, has_stamped, source, source_identity)
-	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	INSERT INTO tracks (user_id, name, submitted_name, recording_mbid, artist, album, release_mbid, url, timestamp, duration_ms, progress_ms, service_base_url, isrc, has_stamped, source, source_identity)
+	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	RETURNING id`,
-		userID, track.Name, track.RecordingMBID, artistString, track.Album, track.ReleaseMBID, track.URL, track.Timestamp,
+		userID, track.Name, track.Name, track.RecordingMBID, artistString, track.Album, track.ReleaseMBID, track.URL, track.Timestamp,
 		track.DurationMs, track.ProgressMs, track.ServiceBaseUrl, track.ISRC, track.HasStamped, source, sourceIdentity).Scan(&trackID)
 
 	if err != nil {
@@ -569,8 +574,8 @@ func (db *DB) HasTrackListen(userID int64, source TrackSource, name string, time
 	var exists bool
 	err := db.QueryRow(`
 	SELECT EXISTS(
-		SELECT 1 FROM tracks WHERE user_id = ? AND source = ? AND name = ? AND timestamp = ?
-	)`, userID, source, name, timestamp).Scan(&exists)
+		SELECT 1 FROM tracks WHERE user_id = ? AND source = ? AND timestamp = ? AND (name = ? OR submitted_name = ?)
+	)`, userID, source, timestamp, name, name).Scan(&exists)
 	return exists, err
 }
 

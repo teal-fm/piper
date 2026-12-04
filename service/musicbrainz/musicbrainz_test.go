@@ -220,7 +220,7 @@ func TestSearchMusicBrainzRetryOn503And429(t *testing.T) {
 }
 
 func TestSelectBestRecording(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 
 	t.Run("prefers studio over demo with higher lucene score", func(t *testing.T) {
 		recs := []Recording{
@@ -497,7 +497,7 @@ func TestNormalizeTitleForMatch(t *testing.T) {
 }
 
 func TestMatchesExpectedAlbum(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 	tests := []struct {
 		name     string
 		release  string
@@ -807,7 +807,7 @@ func TestGetBestReleaseOfficialCompilationBeforeUntagged(t *testing.T) {
 }
 
 func TestMatchesExpectedAlbumPunctuationAndCrossScript(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 	tests := []struct {
 		name     string
 		relTitle string

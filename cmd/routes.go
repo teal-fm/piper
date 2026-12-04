@@ -55,7 +55,7 @@ func (app *application) routes() http.Handler {
 	mux.HandleFunc("/api/v1/listenbrainz/unset", session.WithAPIAuth(apiUnlinkListenBrainzHandler(app.database, app.listenBrainzService), app.sessionManager))
 	mux.HandleFunc("/api/v1/current-track", session.WithAPIAuth(apiCurrentTrack(app.spotifyService), app.sessionManager)) // Spotify Current
 	mux.HandleFunc("/api/v1/history", session.WithAPIAuth(apiTrackHistory(app.spotifyService), app.sessionManager))       // Spotify History
-	mux.HandleFunc("/api/v1/musicbrainz/search", apiMusicBrainzSearch(app.mbService))                                     // MusicBrainz (public?)
+	mux.HandleFunc("/api/v1/musicbrainz/search", session.WithAPIAuth(apiMusicBrainzSearch(app.mbService), app.sessionManager))
 
 	// Apple Music user authorization (protected with session auth)
 	mux.HandleFunc("/api/v1/applemusic/authorize", session.WithAuth(apiAppleMusicAuthorize(app.database), app.sessionManager))

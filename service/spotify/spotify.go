@@ -857,7 +857,7 @@ func (s *Service) stampTrack(ctx context.Context, userID int64, track *models.Tr
 
 	trackToSubmit := track
 	if s.mb != nil {
-		hydratedTrack, err := musicbrainz.HydrateTrack(s.mb, *track)
+		hydratedTrack, err := musicbrainz.HydrateTrackContext(ctx, s.mb, *track)
 		if err != nil {
 			s.logger.Printf("User %d: Error hydrating track '%s' with MusicBrainz: %v", userID, track.Name, err)
 		} else {

@@ -81,7 +81,7 @@ func TestTransliterationHelpers(t *testing.T) {
 }
 
 func TestMatchRecordingPhonetically(t *testing.T) {
-	c := NewMetadataCleaner("Latin")
+	c := NewMetadataCleaner()
 
 	recs := []Recording{
 		{ID: "rec-1", Title: "君は天然色", Length: 301000, ISRCs: []string{"JPU902002911"}},
@@ -240,6 +240,96 @@ func TestHydrateTrackTier45PureMBBeforeDeezer(t *testing.T) {
 		}
 		if got.ReleaseMBID == nil || *got.ReleaseMBID != "rel-aifongle" {
 			t.Fatalf("got ReleaseMBID=%v, want rel-aifongle", got.ReleaseMBID)
+		}
+	})
+}
+
+func TestPhoneticFalsePositivesAndEdgeCases(t *testing.T) {
+	c := NewMetadataCleaner()
+
+	t.Run("pure latin near-misses and strict collisions never match", func(t *testing.T) {
+		cases := []struct {
+			query     string
+			candidate string
+		}{
+			{query: "Thoughts", candidate: "Thought"},
+			{query: "Part 1", candidate: "Part 2"},
+			{query: "Loves", candidate: "Lives"},
+			{query: "Track 1", candidate: "Track 2"},
+			{query: "Good", candidate: "God"},
+			{query: "Fool", candidate: "For"},
+			{query: "Light", candidate: "Right"},
+			{query: "Call", candidate: "Car"},
+			{query: "Feel", candidate: "Fell"},
+		}
+		for _, tc := range cases {
+			recs := []Recording{{ID: "rec-1", Title: tc.candidate}}
+			if got := matchRecordingPhonetically(recs, models.Track{Name: tc.query}, c); got != nil {
+				t.Errorf("matchRecordingPhonetically(%q vs %q) = %+v, want nil", tc.query, tc.candidate, got)
+			}
+		}
+	})
+
+	t.Run("one-sided and mismatched digits rejected while matching digit succeeds", func(t *testing.T) {
+		if got := matchRecordingPhonetically([]Recording{{ID: "rec-p2", Title: "第2章"}}, models.Track{Name: "Dai 1 Shou"}, c); got != nil {
+			t.Fatalf("Dai 1 Shou matched 第2章: %+v", got)
+		}
+		if got := matchRecordingPhonetically([]Recording{{ID: "rec-nodigits", Title: "第章"}}, models.Track{Name: "Dai 1 Shou"}, c); got != nil {
+			t.Fatalf("Dai 1 Shou matched 第章: %+v", got)
+		}
+		if got := matchRecordingPhonetically([]Recording{{ID: "rec-op2", Title: "オープニング2"}}, models.Track{Name: "Opening"}, c); got != nil {
+			t.Fatalf("Opening matched オープニング2: %+v", got)
+		}
+		if got := matchRecordingPhonetically([]Recording{{ID: "rec-p2", Title: "第2章"}}, models.Track{Name: "Dai 2 Shou"}, c); got == nil || got.ID != "rec-p2" {
+			t.Fatalf("Dai 2 Shou got %+v, want rec-p2", got)
+		}
+	})
+
+	t.Run("hepburn macrons and diacritics fold cleanly", func(t *testing.T) {
+		cases := []struct {
+			input string
+			want  string
+		}{
+			{input: "Shōtō", want: "shoto"},
+			{input: "Jūnihun", want: "junihun"},
+			{input: "Tōkyō", want: "tokyo"},
+			{input: "Björk", want: "bjork"},
+		}
+		for _, tc := range cases {
+			if got := normalizePhonetic(tc.input); got != tc.want {
+				t.Errorf("normalizePhonetic(%q) = %q, want %q", tc.input, got, tc.want)
+			}
+		}
+
+		recs := []Recording{{ID: "rec-canaria", Title: "カナリア諸島にて"}}
+		got := matchRecordingPhonetically(recs, models.Track{Name: "Canaria Shōtō Nite"}, c)
+		if got == nil || got.ID != "rec-canaria" {
+			t.Fatalf("Canaria Shōtō Nite got %+v, want rec-canaria", got)
+		}
+	})
+
+	t.Run("tie-breaking is transitive and order independent", func(t *testing.T) {
+		officialRel := Release{
+			ID:           "rel-off",
+			Title:        "Album",
+			Status:       "Official",
+			ReleaseGroup: &ReleaseGroup{PrimaryType: "Album"},
+		}
+		recA := Recording{ID: "rec-a", Title: "きみはてんねんしょく", Length: 301000, ISRCs: []string{"JP1"}, Releases: []Release{officialRel}}
+		recB := Recording{ID: "rec-b", Title: "きみはてんねんしよく", Length: 301000, ISRCs: []string{"JP2"}, Releases: []Release{officialRel}}
+		recC := Recording{ID: "rec-c", Title: "きみはてんねんしょき"}
+
+		got1 := matchRecordingPhonetically([]Recording{recA, recB, recC}, models.Track{Name: "Kimi wa Tennenshoku", DurationMs: 301000}, c)
+		got2 := matchRecordingPhonetically([]Recording{recC, recB, recA}, models.Track{Name: "Kimi wa Tennenshoku", DurationMs: 301000}, c)
+		if got1 == nil || got2 == nil || got1.ID != got2.ID {
+			t.Fatalf("order-dependent phonetic selection: got1=%+v got2=%+v", got1, got2)
+		}
+	})
+
+	t.Run("matchesExpectedAlbum strips release editions on cross-script albums", func(t *testing.T) {
+		matcher := newAlbumMatcher("Arubamu", c)
+		if !matcher.matches("アルバム (Deluxe Edition)") {
+			t.Fatal("expected Arubamu to match アルバム (Deluxe Edition)")
 		}
 	})
 }

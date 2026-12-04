@@ -3,9 +3,7 @@ package musicbrainz
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -31,79 +29,128 @@ func (s *Service) pickBestReleaseForTracklist(releases []Release, album string) 
 	if len(releases) == 0 {
 		return nil
 	}
-	expectedNorm := normalizeTitleForMatch(album)
-	cleaned, _ := s.cleaner.CleanRelease(album)
-	cleanedNorm := normalizeTitleForMatch(cleaned)
-
-	for i := range releases {
-		r := &releases[i]
-		if r.Status == "Official" && matchesExpectedAlbum(r.Title, expectedNorm, cleanedNorm, &s.cleaner) {
-			return r
+	matcher := newAlbumMatcher(album, &s.cleaner)
+	for _, requireOfficial := range []bool{true, false} {
+		for i := range releases {
+			r := &releases[i]
+			if requireOfficial && r.Status != "Official" {
+				continue
+			}
+			if !requireOfficial && r.Status != "" {
+				continue
+			}
+			if matcher.matches(r.Title) {
+				return r
+			}
 		}
 	}
-	for i := range releases {
-		r := &releases[i]
-		if r.Status == "Official" {
-			return r
-		}
-	}
-	return &releases[0]
+	return nil
 }
 
 func (s *Service) pickBestPhoneticRelease(releases []Release, album string) *Release {
-	bestIdx := -1
-	bestSim := 0.0
+	type scoredRelease struct {
+		idx      int
+		sim      float64
+		official bool
+		date     string
+	}
+	var candidates []scoredRelease
+	maxSim := 0.0
 	for i := range releases {
 		r := &releases[i]
-		sim := matchTitlePhonetically(album, r.Title, &s.cleaner)
+		sim := matchReleasePhonetically(album, r.Title, &s.cleaner)
 		if sim < 0.78 {
 			continue
 		}
-		if bestIdx == -1 || sim > bestSim+0.02 {
-			bestIdx = i
-			bestSim = sim
-			continue
+		if sim > maxSim {
+			maxSim = sim
 		}
-		if sim >= bestSim-0.02 {
-			cur := &releases[bestIdx]
-			rOfficial := isOfficialAlbum(r)
-			curOfficial := isOfficialAlbum(cur)
-			if rOfficial != curOfficial {
-				if rOfficial {
-					bestIdx = i
-					bestSim = sim
-				}
-				continue
-			}
-			if r.Date != "" && (cur.Date == "" || r.Date < cur.Date) {
-				bestIdx = i
-				bestSim = sim
-			}
-		}
+		candidates = append(candidates, scoredRelease{
+			idx:      i,
+			sim:      sim,
+			official: isOfficialAlbum(r),
+			date:     r.Date,
+		})
 	}
-	if bestIdx == -1 {
+	if len(candidates) == 0 {
 		return nil
 	}
-	return &releases[bestIdx]
+
+	best := candidates[0]
+	found := false
+	for _, c := range candidates {
+		if c.sim < maxSim-0.02 {
+			continue
+		}
+		if !found {
+			best = c
+			found = true
+			continue
+		}
+		if c.official != best.official {
+			if c.official {
+				best = c
+			}
+			continue
+		}
+		if c.date != best.date {
+			if c.date != "" && (best.date == "" || c.date < best.date) {
+				best = c
+			}
+			continue
+		}
+		if c.sim > best.sim {
+			best = c
+		}
+	}
+	return &releases[best.idx]
 }
 
 func (s *Service) lookupRelease(ctx context.Context, releaseID string) (*releaseLookupResponse, error) {
 	lookupURL := fmt.Sprintf("https://musicbrainz.org/ws/2/release/%s?fmt=json&inc=recordings+artist-credits+isrcs", url.PathEscape(releaseID))
-	lookupResp, err := s.doRequestWithRetry(ctx, lookupURL)
-	if err != nil {
+	var rel releaseLookupResponse
+	if err := s.fetchMBJSON(ctx, lookupURL, &rel); err != nil {
 		return nil, err
 	}
-	defer lookupResp.Body.Close()
-
-	if lookupResp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MusicBrainz release lookup to %s returned status %d", lookupURL, lookupResp.StatusCode)
-	}
-
-	var rel releaseLookupResponse
-	if err := json.NewDecoder(lookupResp.Body).Decode(&rel); err != nil {
-		return nil, fmt.Errorf("failed to decode release lookup response: %w", err)
-	}
 	return &rel, nil
+}
+
+func collectReleaseTracks(rel *releaseLookupResponse, attachMeta *Release, preferTrackTitle bool) []Recording {
+	var recs []Recording
+	for _, m := range rel.Media {
+		for _, t := range m.Tracks {
+			rec := t.Recording
+			if rec.ID == "" {
+				continue
+			}
+			if preferTrackTitle {
+				rec.Title = cmp.Or(t.Title, rec.Title)
+			} else {
+				rec.Title = cmp.Or(rec.Title, t.Title)
+			}
+			rec.Length = cmp.Or(rec.Length, t.Length)
+			if len(rec.ArtistCredit) == 0 {
+				rec.ArtistCredit = t.ArtistCredit
+			}
+			if attachMeta != nil {
+				if len(rec.Releases) == 0 {
+					rec.Releases = []Release{*attachMeta}
+				}
+			} else {
+				// Clear releases so acceptCandidate hydrates canonical Official releases via rid lookup.
+				rec.Releases = nil
+			}
+			recs = append(recs, rec)
+		}
+	}
+	return recs
+}
+
+func formatLuceneTerm(field, val string) string {
+	if isValidLuceneIdentifier(val) {
+		return field + ":" + val
+	}
+	return fmt.Sprintf(`%s:"%s"`, field, escapeLuceneQuoted(val))
 }
 
 // GetReleaseRecordingsByArtistAndAlbum finds the best matching MusicBrainz
@@ -117,45 +164,30 @@ func (s *Service) GetReleaseRecordingsByArtistAndAlbum(ctx context.Context, arti
 	}
 
 	cacheKey := "reltracks:" + artistID + "\x00" + normalizeTitleForMatch(cleanedAlbum)
-	if recs, found := s.getCacheEntry(cacheKey); found {
-		return recs, nil
+	if recs, found := s.catalogCache.get(cacheKey); found {
+		return slices.Clone(recs), nil
 	}
 
-	query := fmt.Sprintf(`release:"%s" AND arid:%s`, escapeLuceneQuoted(cleanedAlbum), artistID)
+	query := fmt.Sprintf(`release:"%s" AND %s`, escapeLuceneQuoted(cleanedAlbum), formatLuceneTerm("arid", artistID))
 	searchURL := fmt.Sprintf("https://musicbrainz.org/ws/2/release?query=%s&fmt=json&limit=5", url.QueryEscape(query))
 
-	resp, err := s.doRequestWithRetry(ctx, searchURL)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MusicBrainz release search to %s returned status %d", searchURL, resp.StatusCode)
-	}
-
 	var searchRes releaseSearchResponse
-	if err := json.NewDecoder(resp.Body).Decode(&searchRes); err != nil {
-		return nil, fmt.Errorf("failed to decode release search response: %w", err)
+	if err := s.fetchMBJSON(ctx, searchURL, &searchRes); err != nil {
+		return nil, err
 	}
 
 	picked := s.pickBestReleaseForTracklist(searchRes.Releases, album)
 	if picked == nil {
 		browseURL := fmt.Sprintf("https://musicbrainz.org/ws/2/release?artist=%s&type=%s&status=official&limit=100&fmt=json&inc=release-groups",
 			url.QueryEscape(artistID), url.QueryEscape("album|ep|single"))
-		browseResp, browseErr := s.doRequestWithRetry(ctx, browseURL)
-		if browseErr == nil {
-			defer browseResp.Body.Close()
-			if browseResp.StatusCode == http.StatusOK {
-				var browseRes releaseSearchResponse
-				if decErr := json.NewDecoder(browseResp.Body).Decode(&browseRes); decErr == nil {
-					picked = s.pickBestPhoneticRelease(browseRes.Releases, album)
-				}
-			}
+		var browseRes releaseSearchResponse
+		if err := s.fetchMBJSON(ctx, browseURL, &browseRes); err != nil {
+			return nil, err
 		}
+		picked = s.pickBestPhoneticRelease(browseRes.Releases, album)
 	}
 	if picked == nil {
-		s.setCacheEntry(cacheKey, nil)
+		s.catalogCache.set(cacheKey, nil)
 		return nil, nil
 	}
 
@@ -174,26 +206,8 @@ func (s *Service) GetReleaseRecordingsByArtistAndAlbum(ctx context.Context, arti
 		ReleaseGroup:   picked.ReleaseGroup,
 	}
 
-	var recs []Recording
-	for _, m := range rel.Media {
-		for _, t := range m.Tracks {
-			rec := t.Recording
-			if rec.ID == "" {
-				continue
-			}
-			rec.Title = cmp.Or(rec.Title, t.Title)
-			rec.Length = cmp.Or(rec.Length, t.Length)
-			if len(rec.ArtistCredit) == 0 {
-				rec.ArtistCredit = t.ArtistCredit
-			}
-			if len(rec.Releases) == 0 {
-				rec.Releases = []Release{relMeta}
-			}
-			recs = append(recs, rec)
-		}
-	}
-
-	s.setCacheEntry(cacheKey, recs)
+	recs := collectReleaseTracks(rel, &relMeta, false)
+	s.catalogCache.set(cacheKey, slices.Clone(recs))
 	return recs, nil
 }
 
@@ -209,34 +223,23 @@ func (s *Service) GetPseudoReleaseRecordingsByArtistAndAlbum(ctx context.Context
 	}
 
 	cacheKey := "pseudorel:" + artistID + "\x00" + normalizeTitleForMatch(cleanedAlbum)
-	if recs, found := s.getCacheEntry(cacheKey); found {
-		return recs, nil
+	if recs, found := s.catalogCache.get(cacheKey); found {
+		return slices.Clone(recs), nil
 	}
 
-	query := fmt.Sprintf(`release:"%s" AND arid:%s AND status:"Pseudo-Release"`, escapeLuceneQuoted(cleanedAlbum), artistID)
+	query := fmt.Sprintf(`release:"%s" AND %s AND status:"Pseudo-Release"`, escapeLuceneQuoted(cleanedAlbum), formatLuceneTerm("arid", artistID))
 	searchURL := fmt.Sprintf("https://musicbrainz.org/ws/2/release?query=%s&fmt=json&limit=5", url.QueryEscape(query))
 
-	resp, err := s.doRequestWithRetry(ctx, searchURL)
-	if err != nil {
+	var searchRes releaseSearchResponse
+	if err := s.fetchMBJSON(ctx, searchURL, &searchRes); err != nil {
 		return nil, err
 	}
-	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MusicBrainz pseudo-release search to %s returned status %d", searchURL, resp.StatusCode)
-	}
-
-	var searchRes releaseSearchResponse
-	if err := json.NewDecoder(resp.Body).Decode(&searchRes); err != nil {
-		return nil, fmt.Errorf("failed to decode pseudo-release search response: %w", err)
-	}
-
-	expectedNorm := normalizeTitleForMatch(album)
-	cleanedNorm := normalizeTitleForMatch(cleanedAlbum)
+	matcher := newAlbumMatcher(album, &s.cleaner)
 	var picked []*Release
 	for i := range searchRes.Releases {
 		r := &searchRes.Releases[i]
-		if r.Status == "Pseudo-Release" && matchesExpectedAlbum(r.Title, expectedNorm, cleanedNorm, &s.cleaner) {
+		if r.Status == "Pseudo-Release" && matcher.matches(r.Title) {
 			picked = append(picked, r)
 			if len(picked) >= 2 {
 				break
@@ -244,7 +247,7 @@ func (s *Service) GetPseudoReleaseRecordingsByArtistAndAlbum(ctx context.Context
 		}
 	}
 	if len(picked) == 0 {
-		s.setCacheEntry(cacheKey, nil)
+		s.catalogCache.set(cacheKey, nil)
 		return nil, nil
 	}
 
@@ -254,32 +257,15 @@ func (s *Service) GetPseudoReleaseRecordingsByArtistAndAlbum(ctx context.Context
 		if err != nil {
 			return nil, err
 		}
-		for _, m := range rel.Media {
-			for _, t := range m.Tracks {
-				rec := t.Recording
-				if rec.ID == "" {
-					continue
-				}
-				rec.Title = cmp.Or(t.Title, rec.Title)
-				rec.Length = cmp.Or(rec.Length, t.Length)
-				if len(rec.ArtistCredit) == 0 {
-					rec.ArtistCredit = t.ArtistCredit
-				}
-				// Clear releases so acceptCandidate hydrates canonical Official releases via rid lookup.
-				rec.Releases = nil
-				recs = append(recs, rec)
-			}
-		}
+		recs = append(recs, collectReleaseTracks(rel, nil, true)...)
 	}
 
-	s.setCacheEntry(cacheKey, recs)
+	s.catalogCache.set(cacheKey, slices.Clone(recs))
 	return recs, nil
 }
 
 // BrowseArtistRecordings fetches up to 100 recordings for a known artist MBID,
-// cached in memory. Note: MusicBrainz's recording browse endpoint does not
-// support inc=releases, so callers that match a recording should look up its
-// releases separately if needed.
+// cached in memory.
 func (s *Service) BrowseArtistRecordings(ctx context.Context, artistID string) ([]Recording, error) {
 	artistID = strings.TrimSpace(artistID)
 	if artistID == "" {
@@ -287,72 +273,56 @@ func (s *Service) BrowseArtistRecordings(ctx context.Context, artistID string) (
 	}
 
 	cacheKey := "artrecs:" + artistID
-	if recs, found := s.getCacheEntry(cacheKey); found {
-		return recs, nil
+	if recs, found := s.catalogCache.get(cacheKey); found {
+		return slices.Clone(recs), nil
 	}
 
 	endpoint := fmt.Sprintf("https://musicbrainz.org/ws/2/recording?artist=%s&limit=100&fmt=json&inc=artist-credits+isrcs", url.QueryEscape(artistID))
-	resp, err := s.doRequestWithRetry(ctx, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MusicBrainz artist recordings browse to %s returned status %d", endpoint, resp.StatusCode)
-	}
-
-	result, err := decodeResponse(resp, endpoint)
-	if err != nil {
+	var result SearchResponse
+	if err := s.fetchMBJSON(ctx, endpoint, &result); err != nil {
 		return nil, err
 	}
 
-	s.setCacheEntry(cacheKey, result.Recordings)
+	s.catalogCache.set(cacheKey, slices.Clone(result.Recordings))
 	return result.Recordings, nil
 }
 
 // LookupRecordingByID fetches full search metadata (including releases) for an
-// exact recording MBID, cached via searchCache.
+// exact recording MBID, cached in memory including negative misses.
 func (s *Service) LookupRecordingByID(ctx context.Context, recordingID string) (*Recording, error) {
 	recordingID = strings.TrimSpace(recordingID)
 	if recordingID == "" {
 		return nil, nil
 	}
 	cacheKey := "rid:" + recordingID
-	if recs, found := s.getCacheEntry(cacheKey); found && len(recs) > 0 {
-		r := recs[0]
-		return &r, nil
+	if rec, found := s.recordingCache.get(cacheKey); found {
+		if rec == nil {
+			return nil, nil
+		}
+		copied := *rec
+		return &copied, nil
 	}
 
-	endpoint := buildSearchEndpoint("rid:" + recordingID)
-	resp, err := s.doRequestWithRetry(ctx, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MusicBrainz recording rid lookup to %s returned status %d", endpoint, resp.StatusCode)
-	}
-
-	result, err := decodeResponse(resp, endpoint)
-	if err != nil {
+	endpoint := buildSearchEndpoint(formatLuceneTerm("rid", recordingID))
+	var result SearchResponse
+	if err := s.fetchMBJSON(ctx, endpoint, &result); err != nil {
 		return nil, err
 	}
 	if len(result.Recordings) == 0 {
-		s.setCacheEntry(cacheKey, nil)
+		s.recordingCache.set(cacheKey, nil)
 		return nil, nil
 	}
-	s.setCacheEntry(cacheKey, result.Recordings[:1])
-	r := result.Recordings[0]
-	return &r, nil
+	stored := result.Recordings[0]
+	s.recordingCache.set(cacheKey, &stored)
+	ret := result.Recordings[0]
+	return &ret, nil
 }
 
 type workSearchResponse struct {
 	Works []struct {
 		ID    string `json:"id"`
 		Title string `json:"title"`
-		Score int    `json:"score"`
+		Score *int   `json:"score"`
 	} `json:"works"`
 }
 
@@ -366,36 +336,23 @@ func (s *Service) SearchWorkNativeTitles(ctx context.Context, title string) ([]s
 	}
 
 	cacheKey := "work:" + normalizeTitleForMatch(cleaned)
-	if cached, found := s.getArtistCacheEntry(cacheKey); found {
-		if cached == "" {
-			return nil, nil
-		}
-		return strings.Split(cached, "\x00"), nil
+	if cached, found := s.workTitleCache.get(cacheKey); found {
+		return slices.Clone(cached), nil
 	}
 
 	escaped := escapeLuceneQuoted(cleaned)
 	query := fmt.Sprintf(`work:"%s" OR alias:"%s"`, escaped, escaped)
 	endpoint := fmt.Sprintf("https://musicbrainz.org/ws/2/work?query=%s&fmt=json&limit=5", url.QueryEscape(query))
 
-	resp, err := s.doRequestWithRetry(ctx, endpoint)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("MusicBrainz work search to %s returned status %d", endpoint, resp.StatusCode)
-	}
-
 	var result workSearchResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return nil, fmt.Errorf("failed to decode work search response from %s: %w", endpoint, err)
+	if err := s.fetchMBJSON(ctx, endpoint, &result); err != nil {
+		return nil, err
 	}
 
 	var titles []string
 	for _, w := range result.Works {
 		t := strings.TrimSpace(w.Title)
-		if t == "" || (w.Score > 0 && w.Score < 75) || !hasPhoneticNonLatin(t) {
+		if t == "" || (w.Score != nil && *w.Score < 75) || !hasPhoneticNonLatin(t) {
 			continue
 		}
 		if slices.Contains(titles, t) {
@@ -407,6 +364,6 @@ func (s *Service) SearchWorkNativeTitles(ctx context.Context, title string) ([]s
 		}
 	}
 
-	s.setArtistCacheEntry(cacheKey, strings.Join(titles, "\x00"))
+	s.workTitleCache.set(cacheKey, slices.Clone(titles))
 	return titles, nil
 }

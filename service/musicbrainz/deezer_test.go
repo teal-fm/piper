@@ -230,3 +230,113 @@ func TestLookupDeezerISRCVerificationAndErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestDeezerMultiArtistQuotaDurationAndVariants(t *testing.T) {
+	t.Run("rejects short substring artist collision", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			return jsonResponse(http.StatusOK, `{
+				"data":[
+					{"id":1,"title":"Sanji Juunihun","duration":200,"artist":{"name":"In"}},
+					{"id":2,"title":"Sanji Juunihun","duration":200,"artist":{"name":"Su"}}
+				]
+			}`), nil
+		})
+
+		isrc, err := s.LookupDeezerISRC(context.Background(), "Sanji Juunihun", "TAKU INOUE, HOSHIMACHI SUISEI", 0)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if isrc != "" {
+			t.Fatalf("expected empty ISRC for substring artist collision, got %q", isrc)
+		}
+	})
+
+	t.Run("accepts exact comma-separated artist token", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search" {
+				return jsonResponse(http.StatusOK, `{
+					"data":[{"id":42,"title":"Sanji Juunihun","duration":200,"artist":{"name":"TAKU INOUE"}}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"id":42,"isrc":"JPTF02116301"}`), nil
+		})
+
+		isrc, err := s.LookupDeezerISRC(context.Background(), "Sanji Juunihun", "TAKU INOUE, HOSHIMACHI SUISEI", 0)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if isrc != "JPTF02116301" {
+			t.Fatalf("got ISRC=%q, want JPTF02116301", isrc)
+		}
+	})
+
+	t.Run("does not cache HTTP 200 Deezer quota errors as empty miss", func(t *testing.T) {
+		calls := 0
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return jsonResponse(http.StatusOK, `{"error":{"type":"QuotaException","message":"Quota limit exceeded","code":4}}`), nil
+			}
+			if r.URL.Path == "/search" {
+				return jsonResponse(http.StatusOK, `{"data":[{"id":55,"title":"Track","duration":180,"artist":{"name":"Artist"}}]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"id":55,"isrc":"USXX00000055"}`), nil
+		})
+
+		if _, err := s.LookupDeezerISRC(context.Background(), "Track", "Artist", 180000); err == nil {
+			t.Fatal("expected error for Deezer QuotaException payload")
+		}
+		isrc, err := s.LookupDeezerISRC(context.Background(), "Track", "Artist", 180000)
+		if err != nil {
+			t.Fatalf("retry after quota error failed: %v", err)
+		}
+		if isrc != "USXX00000055" {
+			t.Fatalf("got ISRC=%q, want USXX00000055", isrc)
+		}
+	})
+
+	t.Run("duration cache key isolates short snippet misses from full-length lookups", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search" {
+				return jsonResponse(http.StatusOK, `{"data":[{"id":70,"title":"Track","duration":240,"artist":{"name":"Artist"}}]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"id":70,"isrc":"USXX00000070"}`), nil
+		})
+
+		snippetISRC, err := s.LookupDeezerISRC(context.Background(), "Track", "Artist", 30000)
+		if err != nil || snippetISRC != "" {
+			t.Fatalf("snippet got (%q, %v), want ('', nil)", snippetISRC, err)
+		}
+		fullISRC, err := s.LookupDeezerISRC(context.Background(), "Track", "Artist", 240000)
+		if err != nil || fullISRC != "USXX00000070" {
+			t.Fatalf("full track got (%q, %v), want ('USXX00000070', nil)", fullISRC, err)
+		}
+	})
+
+	t.Run("requested variant rejects plain studio candidate and matches reversed dual title", func(t *testing.T) {
+		s := newTestMBAndDeezerService(nil)
+		studio := deezerSearchTrack{
+			ID:       1,
+			Title:    "Sultans of Swing",
+			Duration: 348,
+			Artist: struct {
+				Name string `json:"name"`
+			}{Name: "Dire Straits"},
+		}
+		if s.matchesDeezerCandidate(studio, "Sultans of Swing (Live)", "Dire Straits", "Dire Straits", 0) {
+			t.Fatal("expected plain studio recording not to match explicit Live request")
+		}
+
+		native := deezerSearchTrack{
+			ID:       2,
+			Title:    "봄날",
+			Duration: 274,
+			Artist: struct {
+				Name string `json:"name"`
+			}{Name: "BTS"},
+		}
+		if !s.matchesDeezerCandidate(native, "Spring Day (봄날)", "BTS", "BTS", 0) {
+			t.Fatal("expected native Deezer title 봄날 to match reversed dual title Spring Day (봄날)")
+		}
+	})
+}

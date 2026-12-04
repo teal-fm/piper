@@ -2,16 +2,23 @@ package musicbrainz
 
 import (
 	"regexp"
+	"slices"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/dlclark/regexp2"
 )
 
-var artistTopicSuffixRegexp = regexp.MustCompile(`(?i)\s+[-–—]\s+topic$`)
+const regexpMatchTimeout = 100 * time.Millisecond
 
 var symbols = "1234567890!@#$%^&*()-=_+[]{};\"|;'\\<>?/.,~`"
+
+var (
+	artistTopicSuffixRegexp     = regexp.MustCompile(`(?i)\s+[-–—]\s+topic$`)
+	nonRomanizationSuffixRegexp = regexp.MustCompile(`(?i)\b(cover|official\s+audio|audio|lyrics?|lyric\s+video|mv)\b`)
+)
 
 var guffParenWords = []string{
 	"a cappella", "acoustic", "bonus", "censored", "clean", "club", "clubmix", "composition",
@@ -25,18 +32,25 @@ var guffParenWords = []string{
 	"unplugged", "untitled", "version", "ver", "video", "vocal", "vs", "with", "without",
 }
 
-var releaseGuffParenWords = []string{
-	"a cappella", "acoustic", "anniversary", "bonus", "censored", "clean", "clubmix", "club",
-	"collectors", "collector", "complete", "composition", "cut", "dance", "deluxe", "demo",
-	"dialogue", "dirty", "disc", "edition", "edit", "excerpt", "expanded", "explicit", "extended",
-	"instrumental", "interlude", "intro", "karaoke", "live", "long", "main", "master", "maxi",
-	"megamix", "mix", "mono", "official", "orchestral", "original", "outro", "outtakes", "outtake",
-	"piano", "quadraphonic", "radio", "rap", "re-edit", "reedit", "refix", "rehearsal",
-	"reinterpreted", "reissue", "released", "release", "remake", "remastered", "remaster",
-	"remixed", "remix", "remode", "reprise", "reworked", "rework", "rmx", "session", "short",
-	"single", "skit", "special", "stereo", "studio", "super", "takes", "take", "tape", "track",
-	"tryout", "uncensored", "unknown", "unplugged", "untitled", "version", "ver", "video",
-	"vocal", "vs", "without", "with",
+var releaseGuffParenWords = slices.Concat(guffParenWords, []string{
+	"anniversary", "collectors", "collector", "complete", "deluxe", "disc",
+	"edition", "expanded", "reissue", "special", "super",
+})
+
+func init() {
+	sortByLenDesc := func(words []string) {
+		slices.SortFunc(words, func(a, b string) int {
+			if len(b) != len(a) {
+				return len(b) - len(a)
+			}
+			return strings.Compare(a, b)
+		})
+	}
+	// Copy before sorting so shared backing arrays are never aliased across slices.
+	guffParenWords = slices.Clone(guffParenWords)
+	releaseGuffParenWords = slices.Clone(releaseGuffParenWords)
+	sortByLenDesc(guffParenWords)
+	sortByLenDesc(releaseGuffParenWords)
 }
 
 type MetadataCleaner struct {
@@ -44,90 +58,113 @@ type MetadataCleaner struct {
 	releaseExpressions   []*regexp2.Regexp
 	artistExpressions    []*regexp2.Regexp
 	parenGuffExpr        *regexp2.Regexp
-	preferredScript      string
 }
 
-func NewMetadataCleaner(preferredScript string) *MetadataCleaner {
-	recordingPatterns := []string{
+func compileTimedRegexp2(pattern string) *regexp2.Regexp {
+	re := regexp2.MustCompile(pattern, 0)
+	re.MatchTimeout = regexpMatchTimeout
+	return re
+}
+
+func NewMetadataCleaner() *MetadataCleaner {
+	enclosedPatterns := []string{
 		`(?<title>.+?)\s+(?<enclosed>\(.+\)|\[.+\]|\{.+\}|\<.+\>)$`,
 		`(?<title>.+?)\s*(?<enclosed>（.+）|【.+】)$`,
+	}
+
+	recordingPatterns := append(slices.Clone(enclosedPatterns),
 		`(?<title>.+?)\s+?(?<feat>[\[\(]?(?:feat(?:uring)?|ft)\b\.?)\s*?(?<artists>.+)\s*`,
 		`(?<title>.+?)(?:\s+?[\u2010\u2012\u2013\u2014~/-])(?![^(]*\))(?<dash>.*)`,
 		`(?<title>.+?)\s+[+＋]\s+(?<collab>.+)$`,
-	}
-
-	releasePatterns := []string{
-		`(?<title>.+?)\s+(?<enclosed>\(.+\)|\[.+\]|\{.+\}|\<.+\>)$`,
-		`(?<title>.+?)\s*(?<enclosed>（.+）|【.+】)$`,
-	}
+	)
 
 	artistPatterns := []string{
 		`(?<title>.+?)(?:\s*?,)(?<comma>.*)`,
 		`(?<title>.+?)(?:\s+?(&|with))(?<dash>.*)`,
 	}
 
-	compiledRecording := make([]*regexp2.Regexp, 0, len(recordingPatterns))
-	for _, pattern := range recordingPatterns {
-		compiledRecording = append(compiledRecording, regexp2.MustCompile(`(?i)`+pattern, 0))
-	}
-
-	compiledRelease := make([]*regexp2.Regexp, 0, len(releasePatterns))
-	for _, pattern := range releasePatterns {
-		compiledRelease = append(compiledRelease, regexp2.MustCompile(`(?i)`+pattern, 0))
-	}
-
-	compiledArtist := make([]*regexp2.Regexp, 0, len(artistPatterns))
-	for _, pattern := range artistPatterns {
-		compiledArtist = append(compiledArtist, regexp2.MustCompile(`(?i)`+pattern, 0))
+	compileAll := func(patterns []string) []*regexp2.Regexp {
+		out := make([]*regexp2.Regexp, 0, len(patterns))
+		for _, p := range patterns {
+			out = append(out, compileTimedRegexp2(`(?i)`+p))
+		}
+		return out
 	}
 
 	return &MetadataCleaner{
-		recordingExpressions: compiledRecording,
-		releaseExpressions:   compiledRelease,
-		artistExpressions:    compiledArtist,
-		preferredScript:      preferredScript,
-		parenGuffExpr:        regexp2.MustCompile(`(20[0-9]{2}|19[0-9]{2})`, 0),
+		recordingExpressions: compileAll(recordingPatterns),
+		releaseExpressions:   compileAll(enclosedPatterns),
+		artistExpressions:    compileAll(artistPatterns),
+		parenGuffExpr:        compileTimedRegexp2(`(20[0-9]{2}|19[0-9]{2})`),
 	}
 }
 
-func (mc *MetadataCleaner) DropForeignChars(text string) string {
-	var b strings.Builder
-	b.Grow(len(text))
-
-	hasForeign := false
-	hasLetter := false
-
-	for _, r := range text {
-		if unicode.Is(unicode.Common, r) || mc.isPreferredScript(r) {
-			b.WriteRune(r)
-			if unicode.IsLetter(r) {
-				hasLetter = true
-			}
-		} else {
-			hasForeign = true
+func classifyScriptLetters(s string) (hasLatin, hasNonLatin bool) {
+	for _, r := range s {
+		if unicode.Is(unicode.Latin, r) {
+			hasLatin = true
+		} else if unicode.IsLetter(r) {
+			hasNonLatin = true
+		}
+		if hasLatin && hasNonLatin {
+			return hasLatin, hasNonLatin
 		}
 	}
-
-	cleaned := strings.TrimSpace(b.String())
-	if hasForeign && len(cleaned) > 0 && hasLetter {
-		return cleaned
-	}
-	return text
+	return hasLatin, hasNonLatin
 }
 
-func (mc *MetadataCleaner) isPreferredScript(r rune) bool {
-	switch mc.preferredScript {
-	case "Latin":
-		return unicode.Is(unicode.Latin, r)
-	case "Han":
-		return unicode.Is(unicode.Han, r)
-	case "Cyrillic":
-		return unicode.Is(unicode.Cyrillic, r)
-	case "Devanagari":
-		return unicode.Is(unicode.Devanagari, r)
-	default:
-		return false
+func isWordBoundaryAt(s string, idx, matchLen int) bool {
+	if idx > 0 {
+		prev, _ := utf8.DecodeLastRuneInString(s[:idx])
+		if unicode.IsLetter(prev) {
+			return false
+		}
 	}
+	afterIdx := idx + matchLen
+	if afterIdx < len(s) {
+		next, _ := utf8.DecodeRuneInString(s[afterIdx:])
+		if unicode.IsLetter(next) {
+			return false
+		}
+	}
+	return true
+}
+
+func removeWordBounded(s string, words []string) string {
+	for _, w := range words {
+		if w == "" || len(w) > len(s) {
+			continue
+		}
+		var out strings.Builder
+		last := 0
+		pos := 0
+		for pos <= len(s)-len(w) {
+			rel := strings.Index(s[pos:], w)
+			if rel < 0 {
+				break
+			}
+			idx := pos + rel
+			if isWordBoundaryAt(s, idx, len(w)) {
+				if out.Cap() == 0 {
+					out.Grow(len(s))
+				}
+				out.WriteString(s[last:idx])
+				last = idx + len(w)
+				pos = last
+				continue
+			}
+			_, step := utf8.DecodeRuneInString(s[idx:])
+			if step <= 0 {
+				step = 1
+			}
+			pos = idx + step
+		}
+		if last > 0 {
+			out.WriteString(s[last:])
+			s = out.String()
+		}
+	}
+	return s
 }
 
 func (mc *MetadataCleaner) IsParenTextLikelyGuff(parenText string) bool {
@@ -135,13 +172,10 @@ func (mc *MetadataCleaner) IsParenTextLikelyGuff(parenText string) bool {
 }
 
 func (mc *MetadataCleaner) isLikelyGuffWithWords(parenText string, words []string) bool {
-	pt := strings.ToLower(parenText)
+	pt := strings.ReplaceAll(strings.ToLower(parenText), "’", "'")
 	beforeLen := utf8.RuneCountInString(pt)
 
-	for _, guff := range words {
-		pt = strings.ReplaceAll(pt, guff, "")
-	}
-
+	pt = removeWordBounded(pt, words)
 	pt, _ = mc.parenGuffExpr.Replace(pt, "", -1, -1)
 	afterLen := utf8.RuneCountInString(pt)
 	replaced := beforeLen - afterLen
@@ -160,10 +194,7 @@ func (mc *MetadataCleaner) isLikelyGuffWithWords(parenText string, words []strin
 	return guffChars > chars
 }
 
-// StripTrailingRomanization strips a trailing " - <romanization>" suffix
-// (such as YouTube Music's "<native> - <latin>") when the left side has
-// non-Latin letters and the right side is pure Latin non-guff text.
-func (mc *MetadataCleaner) StripTrailingRomanization(text string) (string, bool) {
+func splitLastDash(text string) (left, right string, ok bool) {
 	separators := []string{" - ", " – ", " — "}
 	bestIdx := -1
 	bestLen := 0
@@ -174,55 +205,14 @@ func (mc *MetadataCleaner) StripTrailingRomanization(text string) (string, bool)
 		}
 	}
 	if bestIdx <= 0 {
-		return text, false
+		return "", "", false
 	}
-
-	left := strings.TrimSpace(text[:bestIdx])
-	right := strings.TrimSpace(text[bestIdx+bestLen:])
+	left = strings.TrimSpace(text[:bestIdx])
+	right = strings.TrimSpace(text[bestIdx+bestLen:])
 	if left == "" || right == "" {
-		return text, false
+		return "", "", false
 	}
-
-	leftHasNonLatin := false
-	for _, r := range left {
-		if unicode.IsLetter(r) && !unicode.Is(unicode.Latin, r) {
-			leftHasNonLatin = true
-			break
-		}
-	}
-	if !leftHasNonLatin {
-		return text, false
-	}
-
-	rightHasLatin := isPureLatinLetters(right)
-	if !rightHasLatin {
-		return text, false
-	}
-
-	if mc.IsParenTextLikelyGuff(right) {
-		return text, false
-	}
-
-	return left, true
-}
-
-func isPureLatinLetters(s string) bool {
-	hasLatin := false
-	for _, r := range s {
-		if unicode.IsLetter(r) {
-			if !unicode.Is(unicode.Latin, r) {
-				return false
-			}
-			hasLatin = true
-		}
-	}
-	return hasLatin
-}
-
-// StripArtistTopicSuffix removes trailing YouTube Music auto-generated
-// channel suffixes such as " - Topic".
-func (mc *MetadataCleaner) StripArtistTopicSuffix(text string) string {
-	return strings.TrimSpace(artistTopicSuffixRegexp.ReplaceAllString(strings.TrimSpace(text), ""))
+	return left, right, true
 }
 
 func splitTrailingParenPair(text string) (left, inside string, ok bool) {
@@ -270,6 +260,43 @@ func splitTrailingParenPair(text string) (left, inside string, ok bool) {
 	return left, inside, true
 }
 
+func (mc *MetadataCleaner) isLikelyLatinNonRomanization(s string) bool {
+	if mc.IsParenTextLikelyGuff(s) {
+		return true
+	}
+	norm := normalizeTitleForMatch(s)
+	return unwantedVariantRegexp.MatchString(norm) ||
+		liveWordRegexp.MatchString(norm) ||
+		videoWordRegexp.MatchString(norm) ||
+		nonRomanizationSuffixRegexp.MatchString(norm)
+}
+
+// StripTrailingRomanization strips a trailing " - <romanization>" suffix
+// (such as YouTube Music's "<native> - <latin>") when the left side has
+// non-Latin letters and the right side is pure Latin non-guff text.
+func (mc *MetadataCleaner) StripTrailingRomanization(text string) (string, bool) {
+	left, right, ok := splitLastDash(text)
+	if !ok {
+		return text, false
+	}
+
+	_, leftNonLatin := classifyScriptLetters(left)
+	rightLatin, rightNonLatin := classifyScriptLetters(right)
+	if !leftNonLatin || !rightLatin || rightNonLatin {
+		return text, false
+	}
+	if mc.isLikelyLatinNonRomanization(right) {
+		return text, false
+	}
+	return left, true
+}
+
+// StripArtistTopicSuffix removes trailing YouTube Music auto-generated
+// channel suffixes such as " - Topic".
+func (mc *MetadataCleaner) StripArtistTopicSuffix(text string) string {
+	return strings.TrimSpace(artistTopicSuffixRegexp.ReplaceAllString(strings.TrimSpace(text), ""))
+}
+
 // StripTrailingLatinParen strips a trailing "(English Title)" or "[English Title]"
 // suffix when the left side contains non-Latin letters and the enclosed text is
 // pure Latin non-guff text (e.g. "봄날 (Spring Day)" -> "봄날").
@@ -283,10 +310,12 @@ func (mc *MetadataCleaner) StripTrailingLatinParen(text string) (string, bool) {
 	if !ok {
 		return text, false
 	}
-	if !containsNonLatin(left) || !isPureLatinLetters(inside) {
+	_, leftNonLatin := classifyScriptLetters(left)
+	insideLatin, insideNonLatin := classifyScriptLetters(inside)
+	if !leftNonLatin || !insideLatin || insideNonLatin {
 		return text, false
 	}
-	if mc.IsParenTextLikelyGuff(inside) {
+	if mc.isLikelyLatinNonRomanization(inside) {
 		return text, false
 	}
 	return left, true
@@ -299,25 +328,18 @@ func (mc *MetadataCleaner) ExtractTrailingNativeTitle(text string) (string, bool
 	trimmed := strings.TrimSpace(text)
 	if trimmed != "" && mc.ParenChecker(trimmed) {
 		if left, inside, ok := splitTrailingParenPair(trimmed); ok {
-			if isPureLatinLetters(left) && containsNonLatin(inside) && !mc.IsParenTextLikelyGuff(inside) {
+			leftLatin, leftNonLatin := classifyScriptLetters(left)
+			_, insideNonLatin := classifyScriptLetters(inside)
+			if leftLatin && !leftNonLatin && insideNonLatin && !mc.IsParenTextLikelyGuff(inside) {
 				return inside, true
 			}
 		}
 	}
 
-	separators := []string{" - ", " – ", " — "}
-	bestIdx := -1
-	bestLen := 0
-	for _, sep := range separators {
-		if idx := strings.LastIndex(trimmed, sep); idx > bestIdx {
-			bestIdx = idx
-			bestLen = len(sep)
-		}
-	}
-	if bestIdx > 0 {
-		left := strings.TrimSpace(trimmed[:bestIdx])
-		right := strings.TrimSpace(trimmed[bestIdx+bestLen:])
-		if left != "" && right != "" && isPureLatinLetters(left) && containsNonLatin(right) && !mc.IsParenTextLikelyGuff(right) {
+	if left, right, ok := splitLastDash(trimmed); ok {
+		leftLatin, leftNonLatin := classifyScriptLetters(left)
+		_, rightNonLatin := classifyScriptLetters(right)
+		if leftLatin && !leftNonLatin && rightNonLatin && !mc.IsParenTextLikelyGuff(right) {
 			return right, true
 		}
 	}
@@ -339,18 +361,42 @@ func (mc *MetadataCleaner) ParenChecker(text string) bool {
 	return true
 }
 
-func containsNonLatin(s string) bool {
-	for _, r := range s {
-		if unicode.IsLetter(r) && !unicode.Is(unicode.Latin, r) {
-			return true
+func containsAnyWord(text string, words []string) bool {
+	lower := strings.ReplaceAll(strings.ToLower(text), "’", "'")
+	for _, w := range words {
+		if w == "" {
+			continue
+		}
+		pos := 0
+		for pos <= len(lower)-len(w) {
+			rel := strings.Index(lower[pos:], w)
+			if rel < 0 {
+				break
+			}
+			idx := pos + rel
+			if isWordBoundaryAt(lower, idx, len(w)) {
+				return true
+			}
+			_, step := utf8.DecodeRuneInString(lower[idx:])
+			if step <= 0 {
+				step = 1
+			}
+			pos = idx + step
 		}
 	}
 	return false
 }
 
+func groupValue(match *regexp2.Match, name string) string {
+	g := match.GroupByName(name)
+	if g == nil {
+		return ""
+	}
+	return strings.TrimSpace(g.String())
+}
+
 func (mc *MetadataCleaner) CleanRecording(text string) (string, bool) {
 	text = strings.TrimSpace(text)
-
 	if !mc.ParenChecker(text) {
 		return text, false
 	}
@@ -359,25 +405,25 @@ func (mc *MetadataCleaner) CleanRecording(text string) (string, bool) {
 	for {
 		stripped := false
 		for _, expr := range mc.recordingExpressions {
-			match, _ := expr.FindStringMatch(text)
-			if match == nil {
+			match, err := expr.FindStringMatch(text)
+			if err != nil || match == nil {
 				continue
 			}
-			groups := make(map[string]string)
-			for _, name := range expr.GetGroupNames() {
-				groups[name] = strings.TrimSpace(match.GroupByName(name).String())
-			}
 
+			title := groupValue(match, "title")
 			var next string
-			if guffy := groups["enclosed"]; guffy != "" && !containsProtectedRecordingVariant(guffy) && mc.IsParenTextLikelyGuff(guffy) {
-				next = groups["title"]
-			} else if feat := groups["feat"]; feat != "" {
-				next = groups["title"]
-			} else if dash := groups["dash"]; dash != "" && mc.IsParenTextLikelyGuff(dash) {
-				next = groups["title"]
-			} else if collab := groups["collab"]; collab != "" && groups["title"] != "" &&
-				(containsNonLatin(groups["title"]) || containsNonLatin(collab)) {
-				next = groups["title"]
+			if guffy := groupValue(match, "enclosed"); guffy != "" && !containsProtectedRecordingVariant(guffy) && mc.IsParenTextLikelyGuff(guffy) {
+				next = title
+			} else if groupValue(match, "feat") != "" {
+				next = title
+			} else if dash := groupValue(match, "dash"); dash != "" && mc.IsParenTextLikelyGuff(dash) {
+				next = title
+			} else if collab := groupValue(match, "collab"); collab != "" && title != "" {
+				_, titleNonLatin := classifyScriptLetters(title)
+				_, collabNonLatin := classifyScriptLetters(collab)
+				if titleNonLatin || collabNonLatin {
+					next = title
+				}
 			}
 
 			next = strings.TrimSpace(next)
@@ -406,21 +452,6 @@ var protectedRecordingVariantWords = []string{
 	"taylor's version", "re-recorded", "rerecorded",
 }
 
-func containsAnyWord(text string, words []string) bool {
-	lower := strings.ReplaceAll(strings.ToLower(text), "’", "'")
-	for _, w := range words {
-		if idx := strings.Index(lower, w); idx != -1 {
-			beforeOK := idx == 0 || !unicode.IsLetter(rune(lower[idx-1]))
-			afterIdx := idx + len(w)
-			afterOK := afterIdx == len(lower) || !unicode.IsLetter(rune(lower[afterIdx]))
-			if beforeOK && afterOK {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func containsSubstantiveReleaseVariant(text string) bool {
 	return containsAnyWord(text, releaseVariantGuardWords)
 }
@@ -431,7 +462,6 @@ func containsProtectedRecordingVariant(text string) bool {
 
 func (mc *MetadataCleaner) CleanRelease(text string) (string, bool) {
 	text = strings.TrimSpace(text)
-
 	if !mc.ParenChecker(text) {
 		return text, false
 	}
@@ -440,12 +470,12 @@ func (mc *MetadataCleaner) CleanRelease(text string) (string, bool) {
 	for {
 		stripped := false
 		for _, expr := range mc.releaseExpressions {
-			match, _ := expr.FindStringMatch(text)
-			if match == nil {
+			match, err := expr.FindStringMatch(text)
+			if err != nil || match == nil {
 				continue
 			}
-			title := strings.TrimSpace(match.GroupByName("title").String())
-			guffy := strings.TrimSpace(match.GroupByName("enclosed").String())
+			title := groupValue(match, "title")
+			guffy := groupValue(match, "enclosed")
 			if title != "" && guffy != "" && !containsSubstantiveReleaseVariant(guffy) && mc.isLikelyGuffWithWords(guffy, releaseGuffParenWords) {
 				text = title
 				changed = true
@@ -471,20 +501,16 @@ func (mc *MetadataCleaner) CleanArtist(text string) (string, bool) {
 	}
 
 	for _, expr := range mc.artistExpressions {
-		match, _ := expr.FindStringMatch(text)
-		if match != nil {
-			groups := make(map[string]string)
-			for _, name := range expr.GetGroupNames() {
-				groups[name] = strings.TrimSpace(match.GroupByName(name).String())
-			}
-
-			title := groups["title"]
-			firstRune, _ := utf8.DecodeRuneInString(title)
-			if utf8.RuneCountInString(title) > 2 && unicode.IsLetter(firstRune) {
-				text = title
-				changed = true
-				break
-			}
+		match, err := expr.FindStringMatch(text)
+		if err != nil || match == nil {
+			continue
+		}
+		title := groupValue(match, "title")
+		firstRune, _ := utf8.DecodeRuneInString(title)
+		if utf8.RuneCountInString(title) > 2 && unicode.IsLetter(firstRune) {
+			text = title
+			changed = true
+			break
 		}
 	}
 

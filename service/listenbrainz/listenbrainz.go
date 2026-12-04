@@ -49,6 +49,7 @@ type Service struct {
 	userAgent          string
 	musicBrainzService *musicbrainz.Service
 	hydrateTrack       func(models.Track) (*models.Track, error)
+	hydrateTrackCtx    func(context.Context, models.Track) (*models.Track, error)
 	atprotoService     *atprotoauth.AuthService
 	playingNowService  playingNowPublisher
 
@@ -102,8 +103,8 @@ func NewService(database *db.DB, apiURL, userAgent string, musicBrainzService *m
 		logger:             log.New(os.Stdout, "listenbrainz: ", log.LstdFlags|log.Lmsgprefix),
 	}
 	if musicBrainzService != nil {
-		service.hydrateTrack = func(track models.Track) (*models.Track, error) {
-			return musicbrainz.HydrateTrack(musicBrainzService, track)
+		service.hydrateTrackCtx = func(ctx context.Context, track models.Track) (*models.Track, error) {
+			return musicbrainz.HydrateTrackContext(ctx, musicBrainzService, track)
 		}
 	}
 	return service
@@ -356,23 +357,38 @@ func (s *Service) syncListens(ctx context.Context, user *models.User) error {
 			continue
 		}
 
-		if track.RecordingMBID == nil && s.hydrateTrack != nil {
-			hydrated, err := s.hydrateTrack(track)
+		artistName := ""
+		if len(track.Artist) > 0 {
+			artistName = track.Artist[0].Name
+		}
+		if track.RecordingMBID == nil && (s.hydrateTrack != nil || s.hydrateTrackCtx != nil) {
+			var (
+				hydrated *models.Track
+				err      error
+			)
+			if s.hydrateTrack != nil {
+				hydrated, err = s.hydrateTrack(track)
+			} else {
+				hydrated, err = s.hydrateTrackCtx(ctx, track)
+			}
 			if err != nil {
-				s.logger.Printf("Could not hydrate %s by %s: %v", track.Name, track.Artist[0].Name, err)
+				s.logger.Printf("Could not hydrate %s by %s: %v", track.Name, artistName, err)
 			} else if hydrated != nil {
 				track = *hydrated
+				if len(track.Artist) > 0 {
+					artistName = track.Artist[0].Name
+				}
 			}
 		}
 
 		s.enrichTrack(ctx, &track)
 		trackID, err := s.db.SaveListenBrainzTrack(user.ID, sourceIdentity, &track)
 		if err != nil {
-			return fmt.Errorf("saving %s by %s: %w", track.Name, track.Artist[0].Name, err)
+			return fmt.Errorf("saving %s by %s: %w", track.Name, artistName, err)
 		}
 		if user.ATProtoDID != nil && user.MostRecentAtProtoSessionID != nil && s.atprotoService != nil {
 			if err := atprotoservice.PublishStoredPlay(ctx, s.db, user.ID, trackID, s.atprotoService); err != nil {
-				s.logger.Printf("Could not submit %s by %s for user %d: %v", track.Name, track.Artist[0].Name, user.ID, err)
+				s.logger.Printf("Could not submit %s by %s for user %d: %v", track.Name, artistName, user.ID, err)
 			}
 		}
 	}
