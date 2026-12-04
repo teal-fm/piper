@@ -2,6 +2,7 @@ package musicbrainz
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"sync"
@@ -9,19 +10,8 @@ import (
 	"time"
 
 	"github.com/teal-fm/piper/models"
+	"golang.org/x/time/rate"
 )
-
-func TestLuceneEscaping(t *testing.T) {
-	q := buildSearchQuery(SearchParams{
-		Track:   `Say "Hello" \ [Test]: *?`,
-		Artist:  `A\B "C"`,
-		Release: `Rel [1]: "Deluxe"`,
-	})
-	want := `recording:"Say \"Hello\" \\ [Test]: *?" AND artist:"A\\B \"C\"" AND release:"Rel [1]: \"Deluxe\""`
-	if q != want {
-		t.Fatalf("buildSearchQuery() = %s, want %s", q, want)
-	}
-}
 
 func TestYouTubeAndNonYouTubeDashPreservation(t *testing.T) {
 	s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
@@ -525,50 +515,58 @@ func TestHydrateTrackGauntletFixes(t *testing.T) {
 	})
 
 	t.Run("Tier 4.6 rejects 0-ISRC fan cover and Work-alias resolves translated JP title", func(t *testing.T) {
-		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Host == "api.deezer.com" {
-				return jsonResponse(http.StatusOK, `{"data":[]}`), nil
-			}
-			switch r.URL.Path {
-			case "/ws/2/artist":
-				return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-uematsu","name":"植松伸夫","score":100,"aliases":[{"name":"Nobuo Uematsu"}]}]}`), nil
-			case "/ws/2/work":
-				return jsonResponse(http.StatusOK, `{"works":[{"id":"work-owa","title":"片翼の天使","score":100}]}`), nil
-			case "/ws/2/release":
-				return jsonResponse(http.StatusOK, `{"releases":[]}`), nil
-			default:
-				q := r.URL.Query().Get("query")
-				if strings.Contains(q, `recording:"片翼の天使"`) && strings.Contains(q, `artist:"Nobuo Uematsu"`) {
-					t.Errorf("Work-alias fallback should query arid directly, not artist name: %s", q)
+		newOneWingedAngelService := func(withOfficialWork bool) *Service {
+			return newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Host == "api.deezer.com" {
+					return jsonResponse(http.StatusOK, `{"data":[]}`), nil
 				}
-				if strings.Contains(q, `recording:"片翼の天使"`) && strings.Contains(q, "arid:arid-uematsu") {
-					return jsonResponse(http.StatusOK, `{
-						"recordings":[{
-							"id":"rec-katayoku-official",
-							"title":"片翼の天使",
-							"score":100,
-							"length":442000,
-							"artist-credit":[{"name":"植松伸夫","artist":{"id":"arid-uematsu","name":"植松伸夫"}}],
-							"releases":[{"id":"rel-ff7-official","title":"FINAL FANTASY VII: Original Soundtrack","status":"Official","date":"1997-02-10","release-group":{"id":"rg-ff7","title":"FINAL FANTASY VII: Original Soundtrack","primary-type":"Album"}}]
-						}]
-					}`), nil
+				switch r.URL.Path {
+				case "/ws/2/artist":
+					if withOfficialWork {
+						return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-uematsu","name":"植松伸夫","score":100,"aliases":[{"name":"Nobuo Uematsu"}]}]}`), nil
+					}
+					return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-uematsu","name":"植松伸夫","score":100}]}`), nil
+				case "/ws/2/work":
+					if withOfficialWork {
+						return jsonResponse(http.StatusOK, `{"works":[{"id":"work-owa","title":"片翼の天使","score":100}]}`), nil
+					}
+					return jsonResponse(http.StatusOK, `{"works":[]}`), nil
+				case "/ws/2/release":
+					return jsonResponse(http.StatusOK, `{"releases":[]}`), nil
+				default:
+					q := r.URL.Query().Get("query")
+					if withOfficialWork && strings.Contains(q, `recording:"片翼の天使"`) && strings.Contains(q, `artist:"Nobuo Uematsu"`) {
+						t.Errorf("Work-alias fallback should query arid directly, not artist name: %s", q)
+					}
+					if withOfficialWork && strings.Contains(q, `recording:"片翼の天使"`) && strings.Contains(q, "arid:arid-uematsu") {
+						return jsonResponse(http.StatusOK, `{
+							"recordings":[{
+								"id":"rec-katayoku-official",
+								"title":"片翼の天使",
+								"score":100,
+								"length":442000,
+								"artist-credit":[{"name":"植松伸夫","artist":{"id":"arid-uematsu","name":"植松伸夫"}}],
+								"releases":[{"id":"rel-ff7-official","title":"FINAL FANTASY VII: Original Soundtrack","status":"Official","date":"1997-02-10","release-group":{"id":"rg-ff7","title":"FINAL FANTASY VII: Original Soundtrack","primary-type":"Album"}}]
+							}]
+						}`), nil
+					}
+					if strings.Contains(q, `recording:"One-Winged Angel"`) && strings.Contains(q, `release:"FINAL FANTASY VII Original Soundtrack"`) && !strings.Contains(q, "artist:") && !strings.Contains(q, "arid:") {
+						return jsonResponse(http.StatusOK, `{
+							"recordings":[{
+								"id":"rec-final-fantim",
+								"title":"One-Winged Angel",
+								"score":100,
+								"artist-credit":[{"name":"Final FanTim","artist":{"id":"arid-fantim","name":"Final FanTim"}}],
+								"releases":[{"id":"rel-fantim","title":"FINAL FANTASY VII Original Soundtrack [Remastered Edition]","status":"Official","release-group":{"id":"rg-fantim","primary-type":"Album"}}]
+							}]
+						}`), nil
+					}
+					return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
 				}
-				if strings.Contains(q, `recording:"One-Winged Angel"`) && strings.Contains(q, `release:"FINAL FANTASY VII Original Soundtrack"`) && !strings.Contains(q, "artist:") && !strings.Contains(q, "arid:") {
-					return jsonResponse(http.StatusOK, `{
-						"recordings":[{
-							"id":"rec-final-fantim",
-							"title":"One-Winged Angel",
-							"score":100,
-							"artist-credit":[{"name":"Final FanTim","artist":{"id":"arid-fantim","name":"Final FanTim"}}],
-							"releases":[{"id":"rel-fantim","title":"FINAL FANTASY VII Original Soundtrack [Remastered Edition]","status":"Official","release-group":{"id":"rg-fantim","primary-type":"Album"}}]
-						}]
-					}`), nil
-				}
-				return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
-			}
-		})
+			})
+		}
 
-		got, err := HydrateTrack(s, models.Track{
+		got, err := HydrateTrack(newOneWingedAngelService(true), models.Track{
 			Name:   "One-Winged Angel",
 			Album:  "FINAL FANTASY VII Original Soundtrack",
 			Artist: []models.Artist{{Name: "Nobuo Uematsu"}},
@@ -583,34 +581,7 @@ func TestHydrateTrackGauntletFixes(t *testing.T) {
 			t.Fatalf("got Artist=%+v, want 植松伸夫", got.Artist)
 		}
 
-		sFanCoverOnly := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Host == "api.deezer.com" {
-				return jsonResponse(http.StatusOK, `{"data":[]}`), nil
-			}
-			if r.URL.Path == "/ws/2/artist" {
-				return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-uematsu","name":"植松伸夫","score":100}]}`), nil
-			}
-			if r.URL.Path == "/ws/2/work" {
-				return jsonResponse(http.StatusOK, `{"works":[]}`), nil
-			}
-			if r.URL.Path == "/ws/2/release" {
-				return jsonResponse(http.StatusOK, `{"releases":[]}`), nil
-			}
-			q := r.URL.Query().Get("query")
-			if strings.Contains(q, `recording:"One-Winged Angel"`) && strings.Contains(q, `release:"FINAL FANTASY VII Original Soundtrack"`) && !strings.Contains(q, "artist:") && !strings.Contains(q, "arid:") {
-				return jsonResponse(http.StatusOK, `{
-					"recordings":[{
-						"id":"rec-final-fantim",
-						"title":"One-Winged Angel",
-						"score":100,
-						"artist-credit":[{"name":"Final FanTim","artist":{"id":"arid-fantim","name":"Final FanTim"}}],
-						"releases":[{"id":"rel-fantim","title":"FINAL FANTASY VII Original Soundtrack [Remastered Edition]","status":"Official","release-group":{"id":"rg-fantim","primary-type":"Album"}}]
-					}]
-				}`), nil
-			}
-			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
-		})
-		_, err = HydrateTrack(sFanCoverOnly, models.Track{
+		_, err = HydrateTrack(newOneWingedAngelService(false), models.Track{
 			Name:   "One-Winged Angel",
 			Album:  "FINAL FANTASY VII Original Soundtrack",
 			Artist: []models.Artist{{Name: "Nobuo Uematsu"}},
@@ -772,57 +743,6 @@ func TestHydrateTrackPseudoReleaseFallback(t *testing.T) {
 	}
 }
 
-func TestSearchArtistMBIDsRawFirstAndCleanFallback(t *testing.T) {
-	s := newTestMBService(func(r *http.Request) (*http.Response, error) {
-		q := r.URL.Query().Get("query")
-		switch {
-		case strings.Contains(q, `artist:"Tyler, The Creator"`):
-			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-tyler","name":"Tyler, The Creator","score":100}]}`), nil
-		case strings.Contains(q, `artist:"Simon & Garfunkel"`):
-			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-sg","name":"Simon & Garfunkel","score":100}]}`), nil
-		case strings.Contains(q, `artist:"YOASOBI"`):
-			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-yoasobi","name":"YOASOBI","score":100}]}`), nil
-		case strings.Contains(q, `artist:"Monster Siren Records & Guest"`):
-			return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
-		case strings.Contains(q, `artist:"Monster Siren Records"`):
-			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-msr","name":"Monster Siren Records","score":100}]}`), nil
-		case strings.Contains(q, `artist:"Person Unindexed"`):
-			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-spurious","name":"Person Unindexed","score":100}]}`), nil
-		default:
-			return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
-		}
-	})
-
-	cases := []struct {
-		input  string
-		wantID string
-	}{
-		{input: "Tyler, The Creator", wantID: "arid-tyler"},
-		{input: "Simon & Garfunkel", wantID: "arid-sg"},
-		{input: "YOASOBI - Topic", wantID: "arid-yoasobi"},
-		{input: "Monster Siren Records & Guest", wantID: "arid-msr"},
-	}
-
-	for _, tc := range cases {
-		ids, err := s.SearchArtistMBIDs(t.Context(), tc.input)
-		if err != nil {
-			t.Fatalf("SearchArtistMBIDs(%q) failed: %v", tc.input, err)
-		}
-		if len(ids) == 0 || ids[0] != tc.wantID {
-			t.Fatalf("SearchArtistMBIDs(%q) = %v, want %s", tc.input, ids, tc.wantID)
-		}
-	}
-
-	// Non-hyphenated 2-word Western artist names should not resolve to a different Latin artist when reversed.
-	spuriousIDs, err := s.SearchArtistMBIDs(t.Context(), "Unindexed Person")
-	if err != nil {
-		t.Fatalf("SearchArtistMBIDs spurious failed: %v", err)
-	}
-	if len(spuriousIDs) != 0 {
-		t.Fatalf("expected Western 2-word reversal not to match Person Unindexed, got %v", spuriousIDs)
-	}
-}
-
 func TestHydrateTrackReversedDualTitleFallback(t *testing.T) {
 	s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Host == "api.deezer.com" {
@@ -865,82 +785,7 @@ func TestHydrateTrackReversedDualTitleFallback(t *testing.T) {
 	}
 }
 
-func TestHydrateAndCatalogHardeningRegressions(t *testing.T) {
-	t.Run("SearchArtistMBIDs propagates fallback error without 1h negative cache poisoning", func(t *testing.T) {
-		fallbackCalls := 0
-		s := newTestMBService(func(r *http.Request) (*http.Response, error) {
-			q := r.URL.Query().Get("query")
-			if strings.Contains(q, `artist:"Monster Siren Records & Guest"`) {
-				return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
-			}
-			fallbackCalls++
-			if fallbackCalls <= maxRetryAttempts {
-				return jsonResponse(http.StatusServiceUnavailable, "busy"), nil
-			}
-			return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-msr","name":"Monster Siren Records","score":100}]}`), nil
-		})
-
-		if _, err := s.SearchArtistMBIDs(context.Background(), "Monster Siren Records & Guest"); err == nil {
-			t.Fatal("expected error from cleaned fallback 503")
-		}
-		ids, err := s.SearchArtistMBIDs(context.Background(), "Monster Siren Records & Guest")
-		if err != nil {
-			t.Fatalf("retry after 503 failed: %v", err)
-		}
-		if len(ids) != 1 || ids[0] != "arid-msr" {
-			t.Fatalf("got %v, want [arid-msr]", ids)
-		}
-	})
-
-	t.Run("GetReleaseRecordingsByArtistAndAlbum skips fuzzy mismatch and does not cache browse 503", func(t *testing.T) {
-		browseCalls := 0
-		s := newTestMBService(func(r *http.Request) (*http.Response, error) {
-			if r.URL.Path == "/ws/2/release" {
-				if r.URL.Query().Get("artist") != "" {
-					browseCalls++
-					if browseCalls <= maxRetryAttempts {
-						return jsonResponse(http.StatusServiceUnavailable, "busy"), nil
-					}
-					return jsonResponse(http.StatusOK, `{"releases":[{"id":"rel-good","title":"Группа крови","status":"Official","release-group":{"primary-type":"Album"}}]}`), nil
-				}
-				// Fuzzy search returns only an unrelated release.
-				return jsonResponse(http.StatusOK, `{"releases":[{"id":"rel-wrong","title":"Unrelated Compilation","status":"Official"}]}`), nil
-			}
-			if r.URL.Path == "/ws/2/release/rel-good" {
-				return jsonResponse(http.StatusOK, `{"id":"rel-good","title":"Группа крови","status":"Official","media":[{"tracks":[{"title":"Группа крови","recording":{"id":"rec-good","title":"Группа крови"}}]}]}`), nil
-			}
-			return jsonResponse(http.StatusNotFound, ""), nil
-		})
-
-		if _, err := s.GetReleaseRecordingsByArtistAndAlbum(context.Background(), "arid-kino", "Gruppa Krovi"); err == nil {
-			t.Fatal("expected browse 503 error instead of caching wrong release or nil")
-		}
-		recs, err := s.GetReleaseRecordingsByArtistAndAlbum(context.Background(), "arid-kino", "Gruppa Krovi")
-		if err != nil {
-			t.Fatalf("retry failed: %v", err)
-		}
-		if len(recs) != 1 || recs[0].ID != "rec-good" {
-			t.Fatalf("got recs=%+v, want rec-good", recs)
-		}
-	})
-
-	t.Run("LookupRecordingByID caches negative misses", func(t *testing.T) {
-		calls := 0
-		s := newTestMBService(func(r *http.Request) (*http.Response, error) {
-			calls++
-			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
-		})
-		for range 2 {
-			rec, err := s.LookupRecordingByID(context.Background(), "rec-missing")
-			if err != nil || rec != nil {
-				t.Fatalf("got (%+v, %v), want (nil, nil)", rec, err)
-			}
-		}
-		if calls != 1 {
-			t.Fatalf("calls = %d, want 1 cached negative lookup", calls)
-		}
-	})
-
+func TestHydrateHardeningRegressions(t *testing.T) {
 	t.Run("acceptCandidate refuses unhydrated candidate when LookupRecordingByID fails", func(t *testing.T) {
 		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
 			if r.URL.Host == "api.deezer.com" {
@@ -1055,6 +900,348 @@ func TestHydrateAndCatalogHardeningRegressions(t *testing.T) {
 		}
 		if got.RecordingMBID == nil || *got.RecordingMBID != "rec-via-deezer" {
 			t.Fatalf("got RecordingMBID=%v, want rec-via-deezer", got.RecordingMBID)
+		}
+	})
+
+	t.Run("Tier 1 explicit ISRC accepts compilation release immediately", func(t *testing.T) {
+		calls := 0
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			calls++
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, `isrc:"USXX12345678"`) {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"rec-isrc-comp",
+						"title":"Some Song",
+						"score":100,
+						"isrcs":["USXX12345678"],
+						"artist-credit":[{"name":"Artist","artist":{"id":"arid-1","name":"Artist"}}],
+						"releases":[{"id":"rel-comp","title":"Hits 80s","status":"Official","release-group":{"id":"rg-comp","title":"Hits 80s","primary-type":"Album","secondary-types":["Compilation"]}}]
+					}]
+				}`), nil
+			}
+			t.Fatalf("unexpected fallback request after Tier 1 ISRC match: %s", r.URL.String())
+			return nil, nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:   "Some Song",
+			Album:  "Original Studio Album",
+			ISRC:   "USXX12345678",
+			Artist: []models.Artist{{Name: "Artist"}},
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if calls != 1 {
+			t.Fatalf("calls = %d, want 1", calls)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != "rec-isrc-comp" {
+			t.Fatalf("got RecordingMBID=%v, want rec-isrc-comp", got.RecordingMBID)
+		}
+	})
+
+	t.Run("buildResult returns stashed fallbackCandidates when internal hydrateTimeout expires", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "api.deezer.com" {
+				t.Fatal("Deezer should not run after internal hydrateTimeout expires")
+			}
+			if r.URL.Path == "/ws/2/artist" {
+				select {
+				case <-r.Context().Done():
+					return nil, r.Context().Err()
+				case <-time.After(300 * time.Millisecond):
+					return jsonResponse(http.StatusOK, `{"artists":[]}`), nil
+				}
+			}
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, `release:"Studio Album"`) {
+				return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{
+				"recordings":[{
+					"id":"rec-comp-fallback",
+					"title":"Slow Song",
+					"score":95,
+					"artist-credit":[{"name":"Slow Band","artist":{"id":"arid-sb","name":"Slow Band"}}],
+					"releases":[{"id":"rel-comp","title":"Various Hits","status":"Official","release-group":{"id":"rg-comp","title":"Various Hits","primary-type":"Album","secondary-types":["Compilation"]}}]
+				}]
+			}`), nil
+		})
+		s.hydrateTimeout = 40 * time.Millisecond
+
+		got, err := HydrateTrackContext(context.Background(), s, models.Track{
+			Name:   "Slow Song",
+			Album:  "Studio Album",
+			Artist: []models.Artist{{Name: "Slow Band"}},
+		})
+		if err != nil {
+			t.Fatalf("expected stashed fallback to succeed after internal hydrateTimeout, got err=%v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != "rec-comp-fallback" {
+			t.Fatalf("got RecordingMBID=%v, want rec-comp-fallback", got.RecordingMBID)
+		}
+	})
+
+	t.Run("limiter.Wait deadline stops remaining exploratory MB hops cleanly", func(t *testing.T) {
+		mbCalls := 0
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "api.deezer.com" {
+				return jsonResponse(http.StatusOK, `{"data":[]}`), nil
+			}
+			mbCalls++
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		})
+		s.limiter = rate.NewLimiter(rate.Every(10*time.Second), 1)
+		s.hydrateTimeout = 200 * time.Millisecond
+
+		start := time.Now()
+		_, err := HydrateTrackContext(context.Background(), s, models.Track{
+			Name:   "Missing Track",
+			Album:  "Missing Album",
+			Artist: []models.Artist{{Name: "Missing Artist"}},
+		})
+		elapsed := time.Since(start)
+		if !errors.Is(err, errMBLimiterDeadline) {
+			t.Fatalf("expected errMBLimiterDeadline, got %v", err)
+		}
+		if mbCalls != 1 {
+			t.Fatalf("mbCalls = %d, want 1 (subsequent MB hops stopped cleanly)", mbCalls)
+		}
+		if elapsed > 150*time.Millisecond {
+			t.Fatalf("HydrateTrackContext took %v, expected immediate exit on limiter deadline", elapsed)
+		}
+	})
+}
+
+func TestHydrateTrackNoReleaseFallback(t *testing.T) {
+	var queries []string
+	s := newTestMBService(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query().Get("query")
+		queries = append(queries, q)
+		if strings.Contains(q, `release:"90125"`) {
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		}
+		return jsonResponse(http.StatusOK, `{
+			"recordings":[{
+				"id":"rec-yes",
+				"title":"Owner of a Lonely Heart",
+				"score":100,
+				"length":267000,
+				"artist-credit":[{"name":"Yes","artist":{"id":"art-yes","name":"Yes"}}],
+				"releases":[{"id":"rel-90125","title":"90125","status":"Official","date":"1983-11-07","release-group":{"id":"rg-1","title":"90125","primary-type":"Album"}}]
+			}]
+		}`), nil
+	})
+
+	got, err := HydrateTrack(s, models.Track{
+		Name:   "Owner of a Lonely Heart",
+		Album:  "90125 (Deluxe Version)",
+		Artist: []models.Artist{{Name: "Yes"}},
+	})
+	if err != nil {
+		t.Fatalf("HydrateTrack failed: %v", err)
+	}
+	if got.RecordingMBID == nil || *got.RecordingMBID != "rec-yes" {
+		t.Fatalf("got RecordingMBID=%v, want rec-yes", got.RecordingMBID)
+	}
+	if got.ReleaseMBID == nil || *got.ReleaseMBID != "rel-90125" {
+		t.Fatalf("got ReleaseMBID=%v, want rel-90125", got.ReleaseMBID)
+	}
+	if len(queries) != 2 {
+		t.Fatalf("expected 2 queries (with release, then without), got %d: %v", len(queries), queries)
+	}
+}
+
+func TestHydrateTrackArtistAliasFallbackAndRomanizationStrip(t *testing.T) {
+	artistLookups := 0
+	s := newTestMBService(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/ws/2/artist" {
+			artistLookups++
+			return jsonResponse(http.StatusOK, `{
+				"artists":[{
+					"id":"arid-kenshi",
+					"name":"米津玄師",
+					"score":100,
+					"aliases":[{"name":"Kenshi Yonezu"}]
+				}]
+			}`), nil
+		}
+		q := r.URL.Query().Get("query")
+		if strings.Contains(q, "arid:arid-kenshi") && strings.Contains(q, `recording:"死神"`) {
+			return jsonResponse(http.StatusOK, `{
+				"recordings":[{
+					"id":"rec-shinigami",
+					"title":"死神",
+					"score":100,
+					"length":180000,
+					"artist-credit":[{"name":"米津玄師","artist":{"id":"arid-kenshi","name":"米津玄師"}}],
+					"releases":[{"id":"rel-paleblue","title":"Pale Blue","status":"Official","date":"2021-06-16","release-group":{"id":"rg-pb","title":"Pale Blue","primary-type":"Single"}}]
+				}]
+			}`), nil
+		}
+		return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+	})
+
+	got, err := HydrateTrack(s, models.Track{
+		Name:           "死神 - Shinigami",
+		Album:          "Pale Blue",
+		ServiceBaseUrl: "https://music.youtube.com",
+		Artist:         []models.Artist{{Name: "Kenshi Yonezu"}},
+	})
+	if err != nil {
+		t.Fatalf("HydrateTrack failed: %v", err)
+	}
+	if got.Name != "死神" {
+		t.Fatalf("got Name=%q, want 死神", got.Name)
+	}
+	if got.RecordingMBID == nil || *got.RecordingMBID != "rec-shinigami" {
+		t.Fatalf("got RecordingMBID=%v, want rec-shinigami", got.RecordingMBID)
+	}
+	if len(got.Artist) != 1 || got.Artist[0].Name != "米津玄師" {
+		t.Fatalf("got Artist=%+v, want 米津玄師", got.Artist)
+	}
+
+	// Second track by same artist should hit artistCache.
+	_, err = HydrateTrack(s, models.Track{
+		Name:           "死神 - Shinigami",
+		Album:          "LOST CORNER",
+		ServiceBaseUrl: "https://music.youtube.com",
+		Artist:         []models.Artist{{Name: "Kenshi Yonezu"}},
+	})
+	if err != nil {
+		t.Fatalf("second HydrateTrack failed: %v", err)
+	}
+	if artistLookups != 1 {
+		t.Fatalf("artistLookups = %d, want 1 (cached)", artistLookups)
+	}
+}
+
+func TestIsYouTubeSource(t *testing.T) {
+	tests := []struct {
+		name  string
+		track models.Track
+		want  bool
+	}{
+		{name: "music.youtube.com host", track: models.Track{ServiceBaseUrl: "music.youtube.com"}, want: true},
+		{name: "https music.youtube.com", track: models.Track{ServiceBaseUrl: "https://music.youtube.com"}, want: true},
+		{name: "youtube.com host", track: models.Track{ServiceBaseUrl: "youtube.com"}, want: true},
+		{name: "www.youtube.com host", track: models.Track{ServiceBaseUrl: "www.youtube.com"}, want: true},
+		{name: "youtu.be host", track: models.Track{ServiceBaseUrl: "youtu.be"}, want: true},
+		{name: "youtube name", track: models.Track{ServiceBaseUrl: "youtube"}, want: true},
+		{name: "youtube music name", track: models.Track{ServiceBaseUrl: "YouTube Music"}, want: true},
+		{name: "url fallback", track: models.Track{ServiceBaseUrl: "listenbrainz", URL: "https://music.youtube.com/watch?v=abc"}, want: true},
+		{name: "last.fm", track: models.Track{ServiceBaseUrl: "last.fm"}, want: false},
+		{name: "spotify", track: models.Track{ServiceBaseUrl: "open.spotify.com"}, want: false},
+		{name: "apple music", track: models.Track{ServiceBaseUrl: "music.apple.com"}, want: false},
+		{name: "empty", track: models.Track{}, want: false},
+		{name: "notyoutube.com", track: models.Track{ServiceBaseUrl: "notyoutube.com"}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := isYouTubeSource(tt.track); got != tt.want {
+				t.Errorf("isYouTubeSource(%+v) = %v, want %v", tt.track, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestHydrateTrackSkipsRomanizationStripForNonYouTube(t *testing.T) {
+	var queries []string
+	s := newTestMBService(func(r *http.Request) (*http.Response, error) {
+		q := r.URL.Query().Get("query")
+		queries = append(queries, q)
+		return jsonResponse(http.StatusOK, `{
+			"recordings":[{
+				"id":"rec-1",
+				"title":"死神 - Shinigami",
+				"score":100,
+				"artist-credit":[{"name":"Kenshi Yonezu","artist":{"id":"art-1","name":"Kenshi Yonezu"}}]
+			}]
+		}`), nil
+	})
+
+	got, err := HydrateTrack(s, models.Track{
+		Name:           "死神 - Shinigami",
+		ServiceBaseUrl: "last.fm",
+		Artist:         []models.Artist{{Name: "Kenshi Yonezu"}},
+	})
+	if err != nil {
+		t.Fatalf("HydrateTrack failed: %v", err)
+	}
+	if got.Name != "死神 - Shinigami" {
+		t.Fatalf("got Name=%q, want 死神 - Shinigami", got.Name)
+	}
+	if len(queries) == 0 || !strings.Contains(queries[0], `recording:"死神 - Shinigami"`) {
+		t.Fatalf("expected unstripped query, got %v", queries)
+	}
+}
+
+func TestHydrateTrackPreservesExplicitVariant(t *testing.T) {
+	t.Run("matches raw instrumental variant before cleaned fallback", func(t *testing.T) {
+		var queries []string
+		s := newTestMBService(func(r *http.Request) (*http.Response, error) {
+			q := r.URL.Query().Get("query")
+			queries = append(queries, q)
+			if strings.Contains(q, `recording:"Life Will Change - instrumental version"`) {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"rec-inst",
+						"title":"Life Will Change -instrumental version-",
+						"score":100,
+						"artist-credit":[{"name":"Atlus Sound Team","artist":{"id":"art-atlus","name":"Atlus Sound Team"}}]
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:   "Life Will Change - instrumental version",
+			Artist: []models.Artist{{Name: "Atlus Sound Team"}},
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != "rec-inst" {
+			t.Fatalf("got RecordingMBID=%v, want rec-inst", got.RecordingMBID)
+		}
+		if len(queries) != 1 {
+			t.Fatalf("expected 1 raw query, got %d: %v", len(queries), queries)
+		}
+	})
+
+	t.Run("falls back to cleaned title when raw variant has no match", func(t *testing.T) {
+		var queries []string
+		s := newTestMBService(func(r *http.Request) (*http.Response, error) {
+			q := r.URL.Query().Get("query")
+			queries = append(queries, q)
+			if strings.Contains(q, `recording:"Ride Like The Wind"`) {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"rec-orig",
+						"title":"Ride Like The Wind",
+						"score":100,
+						"artist-credit":[{"name":"Christopher Cross","artist":{"id":"art-cc","name":"Christopher Cross"}}]
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:   "Ride Like The Wind (Extended Mix)",
+			Artist: []models.Artist{{Name: "Christopher Cross"}},
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != "rec-orig" {
+			t.Fatalf("got RecordingMBID=%v, want rec-orig", got.RecordingMBID)
+		}
+		if len(queries) != 2 {
+			t.Fatalf("expected 2 queries (raw then cleaned), got %d: %v", len(queries), queries)
 		}
 	})
 }

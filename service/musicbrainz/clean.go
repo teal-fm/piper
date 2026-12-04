@@ -18,6 +18,7 @@ var symbols = "1234567890!@#$%^&*()-=_+[]{};\"|;'\\<>?/.,~`"
 var (
 	artistTopicSuffixRegexp     = regexp.MustCompile(`(?i)\s+[-–—]\s+topic$`)
 	nonRomanizationSuffixRegexp = regexp.MustCompile(`(?i)\b(cover|official\s+audio|audio|lyrics?|lyric\s+video|mv)\b`)
+	yearGuffRegexp              = regexp.MustCompile(`(20[0-9]{2}|19[0-9]{2})`)
 )
 
 var guffParenWords = []string{
@@ -46,7 +47,6 @@ func init() {
 			return strings.Compare(a, b)
 		})
 	}
-	// Copy before sorting so shared backing arrays are never aliased across slices.
 	guffParenWords = slices.Clone(guffParenWords)
 	releaseGuffParenWords = slices.Clone(releaseGuffParenWords)
 	sortByLenDesc(guffParenWords)
@@ -57,7 +57,6 @@ type MetadataCleaner struct {
 	recordingExpressions []*regexp2.Regexp
 	releaseExpressions   []*regexp2.Regexp
 	artistExpressions    []*regexp2.Regexp
-	parenGuffExpr        *regexp2.Regexp
 }
 
 func compileTimedRegexp2(pattern string) *regexp2.Regexp {
@@ -95,7 +94,6 @@ func NewMetadataCleaner() *MetadataCleaner {
 		recordingExpressions: compileAll(recordingPatterns),
 		releaseExpressions:   compileAll(enclosedPatterns),
 		artistExpressions:    compileAll(artistPatterns),
-		parenGuffExpr:        compileTimedRegexp2(`(20[0-9]{2}|19[0-9]{2})`),
 	}
 }
 
@@ -130,6 +128,25 @@ func isWordBoundaryAt(s string, idx, matchLen int) bool {
 	return true
 }
 
+func nextWordBoundary(s, word string, pos int) int {
+	for pos <= len(s)-len(word) {
+		rel := strings.Index(s[pos:], word)
+		if rel < 0 {
+			return -1
+		}
+		idx := pos + rel
+		if isWordBoundaryAt(s, idx, len(word)) {
+			return idx
+		}
+		_, step := utf8.DecodeRuneInString(s[idx:])
+		if step <= 0 {
+			step = 1
+		}
+		pos = idx + step
+	}
+	return -1
+}
+
 func removeWordBounded(s string, words []string) string {
 	for _, w := range words {
 		if w == "" || len(w) > len(s) {
@@ -137,27 +154,17 @@ func removeWordBounded(s string, words []string) string {
 		}
 		var out strings.Builder
 		last := 0
-		pos := 0
-		for pos <= len(s)-len(w) {
-			rel := strings.Index(s[pos:], w)
-			if rel < 0 {
+		for pos := 0; ; {
+			idx := nextWordBoundary(s, w, pos)
+			if idx < 0 {
 				break
 			}
-			idx := pos + rel
-			if isWordBoundaryAt(s, idx, len(w)) {
-				if out.Cap() == 0 {
-					out.Grow(len(s))
-				}
-				out.WriteString(s[last:idx])
-				last = idx + len(w)
-				pos = last
-				continue
+			if out.Cap() == 0 {
+				out.Grow(len(s))
 			}
-			_, step := utf8.DecodeRuneInString(s[idx:])
-			if step <= 0 {
-				step = 1
-			}
-			pos = idx + step
+			out.WriteString(s[last:idx])
+			last = idx + len(w)
+			pos = last
 		}
 		if last > 0 {
 			out.WriteString(s[last:])
@@ -176,7 +183,7 @@ func (mc *MetadataCleaner) isLikelyGuffWithWords(parenText string, words []strin
 	beforeLen := utf8.RuneCountInString(pt)
 
 	pt = removeWordBounded(pt, words)
-	pt, _ = mc.parenGuffExpr.Replace(pt, "", -1, -1)
+	pt = yearGuffRegexp.ReplaceAllString(pt, "")
 	afterLen := utf8.RuneCountInString(pt)
 	replaced := beforeLen - afterLen
 
@@ -321,6 +328,29 @@ func (mc *MetadataCleaner) StripTrailingLatinParen(text string) (string, bool) {
 	return left, true
 }
 
+// StripTrailingNonLatinParen strips a trailing non-Latin parenthetical subtitle
+// (e.g. "Gangnam Style (강남스타일)" -> "Gangnam Style") when the left side is pure Latin.
+func (mc *MetadataCleaner) StripTrailingNonLatinParen(text string) (string, bool) {
+	text = strings.TrimSpace(text)
+	if len(text) < 4 || !mc.ParenChecker(text) {
+		return text, false
+	}
+
+	left, inside, ok := splitTrailingParenPair(text)
+	if !ok {
+		return text, false
+	}
+	leftLatin, leftNonLatin := classifyScriptLetters(left)
+	insideLatin, insideNonLatin := classifyScriptLetters(inside)
+	if !leftLatin || leftNonLatin || !insideNonLatin || insideLatin {
+		return text, false
+	}
+	if mc.IsParenTextLikelyGuff(inside) {
+		return text, false
+	}
+	return left, true
+}
+
 // ExtractTrailingNativeTitle extracts the non-Latin title from reversed dual-title
 // strings like "Spring Day (봄날)", "Racing into the Night (夜に駆ける)", or
 // "Yi Jian Mei - 一翦梅".
@@ -364,24 +394,11 @@ func (mc *MetadataCleaner) ParenChecker(text string) bool {
 func containsAnyWord(text string, words []string) bool {
 	lower := strings.ReplaceAll(strings.ToLower(text), "’", "'")
 	for _, w := range words {
-		if w == "" {
+		if w == "" || len(w) > len(lower) {
 			continue
 		}
-		pos := 0
-		for pos <= len(lower)-len(w) {
-			rel := strings.Index(lower[pos:], w)
-			if rel < 0 {
-				break
-			}
-			idx := pos + rel
-			if isWordBoundaryAt(lower, idx, len(w)) {
-				return true
-			}
-			_, step := utf8.DecodeRuneInString(lower[idx:])
-			if step <= 0 {
-				step = 1
-			}
-			pos = idx + step
+		if nextWordBoundary(lower, w, 0) >= 0 {
+			return true
 		}
 	}
 	return false
@@ -412,7 +429,7 @@ func (mc *MetadataCleaner) CleanRecording(text string) (string, bool) {
 
 			title := groupValue(match, "title")
 			var next string
-			if guffy := groupValue(match, "enclosed"); guffy != "" && !containsProtectedRecordingVariant(guffy) && mc.IsParenTextLikelyGuff(guffy) {
+			if guffy := groupValue(match, "enclosed"); guffy != "" && !containsAnyWord(guffy, protectedRecordingVariantWords) && mc.IsParenTextLikelyGuff(guffy) {
 				next = title
 			} else if groupValue(match, "feat") != "" {
 				next = title
@@ -452,14 +469,6 @@ var protectedRecordingVariantWords = []string{
 	"taylor's version", "re-recorded", "rerecorded",
 }
 
-func containsSubstantiveReleaseVariant(text string) bool {
-	return containsAnyWord(text, releaseVariantGuardWords)
-}
-
-func containsProtectedRecordingVariant(text string) bool {
-	return containsAnyWord(text, protectedRecordingVariantWords)
-}
-
 func (mc *MetadataCleaner) CleanRelease(text string) (string, bool) {
 	text = strings.TrimSpace(text)
 	if !mc.ParenChecker(text) {
@@ -476,7 +485,7 @@ func (mc *MetadataCleaner) CleanRelease(text string) (string, bool) {
 			}
 			title := groupValue(match, "title")
 			guffy := groupValue(match, "enclosed")
-			if title != "" && guffy != "" && !containsSubstantiveReleaseVariant(guffy) && mc.isLikelyGuffWithWords(guffy, releaseGuffParenWords) {
+			if title != "" && guffy != "" && !containsAnyWord(guffy, releaseVariantGuardWords) && mc.isLikelyGuffWithWords(guffy, releaseGuffParenWords) {
 				text = title
 				changed = true
 				stripped = true

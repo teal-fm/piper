@@ -52,7 +52,7 @@ type hydrateSession struct {
 	lastErr            error
 	arids              []string
 	artistLookedUp     bool
-	mbBudgetExhausted  bool
+	mbStopped          bool
 	deezerISRC         string
 }
 
@@ -86,18 +86,26 @@ func newHydrateSession(parentCtx, ctx context.Context, mb *Service, track models
 }
 
 func (s *hydrateSession) canContinueMB() bool {
-	return s.ctx.Err() == nil && !s.mbBudgetExhausted && s.bestResult == nil
+	return s.ctx.Err() == nil && !s.mbStopped && s.bestResult == nil
 }
 
-func (s *hydrateSession) handleError(err error) {
+func (s *hydrateSession) handleError(err error, contextFmt string, args ...any) {
 	if err == nil {
 		return
 	}
 	if errors.Is(err, errMBBudgetExhausted) {
-		s.mbBudgetExhausted = true
+		s.mbStopped = true
+		return
+	}
+	if errors.Is(err, errMBLimiterDeadline) {
+		s.mbStopped = true
+		s.lastErr = err
 		return
 	}
 	s.lastErr = err
+	if contextFmt != "" {
+		s.mb.logger.Printf(contextFmt+": %v", append(args, err)...)
+	}
 }
 
 func (s *hydrateSession) addFallbackCandidate(cand *Recording) {
@@ -119,8 +127,7 @@ func (s *hydrateSession) acceptCandidate(candidate *Recording, checkTrack models
 	if hydrate && len(candidate.Releases) == 0 {
 		fullRec, err := s.mb.LookupRecordingByID(s.ctx, candidate.ID)
 		if err != nil {
-			s.handleError(err)
-			s.mb.logger.Printf("Recording rid lookup failed for %s: %v", candidate.ID, err)
+			s.handleError(err, "Recording rid lookup failed for %s", candidate.ID)
 			return
 		}
 		if fullRec == nil {
@@ -143,10 +150,7 @@ func (s *hydrateSession) runSearch(ctx context.Context, params SearchParams, che
 	}
 	res, err := s.mb.SearchMusicBrainz(ctx, params)
 	if err != nil {
-		s.handleError(err)
-		if !errors.Is(err, errMBBudgetExhausted) {
-			s.mb.logger.Printf("MusicBrainz search failed (%+v): %v", params, err)
-		}
+		s.handleError(err, "MusicBrainz search failed (%+v)", params)
 		return
 	}
 	s.lastErr = nil
@@ -176,10 +180,7 @@ func (s *hydrateSession) ensureArtistMBIDs() {
 	}
 	resolvedIDs, err := s.mb.SearchArtistMBIDs(s.ctx, s.artistArray[0])
 	if err != nil {
-		s.handleError(err)
-		if !errors.Is(err, errMBBudgetExhausted) {
-			s.mb.logger.Printf("Artist alias lookup failed for %q: %v", s.artistArray[0], err)
-		}
+		s.handleError(err, "Artist alias lookup failed for %q", s.artistArray[0])
 		return
 	}
 	s.arids = resolvedIDs
@@ -283,10 +284,7 @@ func (s *hydrateSession) searchPhoneticCatalogTier() {
 		if s.track.Album != "" {
 			relRecs, err := s.mb.GetReleaseRecordingsByArtistAndAlbum(s.ctx, aid, s.track.Album)
 			if err != nil {
-				s.handleError(err)
-				if !errors.Is(err, errMBBudgetExhausted) {
-					s.mb.logger.Printf("Release tracklist lookup failed for arid=%s album=%q: %v", aid, s.track.Album, err)
-				}
+				s.handleError(err, "Release tracklist lookup failed for arid=%s album=%q", aid, s.track.Album)
 			} else if candidate := matchRecordingPhonetically(relRecs, s.rankTrack, &s.mb.cleaner); candidate != nil {
 				s.acceptCandidate(candidate, s.rankTrack, true)
 			}
@@ -294,10 +292,7 @@ func (s *hydrateSession) searchPhoneticCatalogTier() {
 		if s.canContinueMB() {
 			artRecs, err := s.mb.BrowseArtistRecordings(s.ctx, aid)
 			if err != nil {
-				s.handleError(err)
-				if !errors.Is(err, errMBBudgetExhausted) {
-					s.mb.logger.Printf("Artist recordings browse failed for arid=%s: %v", aid, err)
-				}
+				s.handleError(err, "Artist recordings browse failed for arid=%s", aid)
 			} else if candidate := matchRecordingPhonetically(artRecs, s.rankTrack, &s.mb.cleaner); candidate != nil {
 				s.acceptCandidate(candidate, s.rankTrack, true)
 			}
@@ -314,10 +309,7 @@ func (s *hydrateSession) searchWorkAliasTier() {
 	}
 	nativeTitles, err := s.mb.SearchWorkNativeTitles(s.ctx, s.displayTitle)
 	if err != nil {
-		s.handleError(err)
-		if !errors.Is(err, errMBBudgetExhausted) {
-			s.mb.logger.Printf("Work alias lookup failed for %q: %v", s.displayTitle, err)
-		}
+		s.handleError(err, "Work alias lookup failed for %q", s.displayTitle)
 		return
 	}
 	for _, nt := range nativeTitles {
@@ -343,10 +335,7 @@ func (s *hydrateSession) searchPseudoReleaseTier() {
 		}
 		pseudoRecs, err := s.mb.GetPseudoReleaseRecordingsByArtistAndAlbum(s.ctx, aid, s.track.Album)
 		if err != nil {
-			s.handleError(err)
-			if !errors.Is(err, errMBBudgetExhausted) {
-				s.mb.logger.Printf("Pseudo-release tracklist lookup failed for arid=%s album=%q: %v", aid, s.track.Album, err)
-			}
+			s.handleError(err, "Pseudo-release tracklist lookup failed for arid=%s album=%q", aid, s.track.Album)
 			continue
 		}
 		if candidate := matchRecordingPhonetically(pseudoRecs, s.rankTrack, &s.mb.cleaner); candidate != nil {
@@ -356,53 +345,6 @@ func (s *hydrateSession) searchPseudoReleaseTier() {
 			break
 		}
 	}
-}
-
-func (s *hydrateSession) qualifiesReleaseScopedCandidate(relRes []Recording) *Recording {
-	withISRC := make([]Recording, 0, len(relRes))
-	for i := range relRes {
-		if len(relRes[i].ISRCs) > 0 {
-			withISRC = append(withISRC, relRes[i])
-		}
-	}
-	if len(withISRC) == 0 {
-		return nil
-	}
-
-	candidate := selectBestRecording(withISRC, s.rankTrack, &s.mb.cleaner)
-	if candidate == nil {
-		return nil
-	}
-
-	candNorm := normalizeTitleForMatch(candidate.Title)
-	displayNorm := normalizeTitleForMatch(s.displayTitle)
-	cleanedDisplay, _ := s.mb.cleaner.CleanRecording(s.displayTitle)
-	cleanedDisplayNorm := normalizeTitleForMatch(cleanedDisplay)
-	exactTitle := candNorm != "" && (candNorm == displayNorm || (cleanedDisplayNorm != "" && candNorm == cleanedDisplayNorm))
-	if !exactTitle {
-		return nil
-	}
-
-	matcher := newAlbumMatcher(s.track.Album, &s.mb.cleaner)
-	albumMatched := false
-	for i := range candidate.Releases {
-		rel := &candidate.Releases[i]
-		if rel.Status == "Official" && matcher.matches(rel.Title) {
-			albumMatched = true
-			break
-		}
-	}
-	if !albumMatched {
-		return nil
-	}
-
-	if diff, ok := durationDiffMs(s.track.DurationMs, int64(candidate.Length)); ok && diff > 15000 {
-		return nil
-	}
-	if isLowConfidenceRecording(candidate, s.rankTrack, &s.mb.cleaner) {
-		return nil
-	}
-	return candidate
 }
 
 func (s *hydrateSession) searchReleaseScopedTier() {
@@ -418,16 +360,21 @@ func (s *hydrateSession) searchReleaseScopedTier() {
 		Release: s.track.Album,
 	})
 	if err != nil {
-		s.handleError(err)
-		if !errors.Is(err, errMBBudgetExhausted) {
-			s.mb.logger.Printf("Release-scoped search failed for track=%q release=%q: %v", s.displayTitle, s.track.Album, err)
-		}
+		s.handleError(err, "Release-scoped search failed for track=%q release=%q", s.displayTitle, s.track.Album)
 		return
 	}
-	if cand := s.qualifiesReleaseScopedCandidate(relRes); cand != nil {
+	if cand := qualifiesReleaseScopedCandidate(relRes, s.rankTrack, &s.mb.cleaner); cand != nil {
 		s.bestResult = cand
 		s.lastErr = nil
 	}
+}
+
+func (s *hydrateSession) lookupByISRC(isrc string) (*Recording, error) {
+	isrcRes, err := s.mb.SearchMusicBrainz(withMBBudgetBypass(s.ctx), SearchParams{ISRC: isrc})
+	if err != nil {
+		return nil, err
+	}
+	return selectBestRecording(isrcRes, s.rankTrack, &s.mb.cleaner), nil
 }
 
 func (s *hydrateSession) searchDeezerISRCTier() {
@@ -443,13 +390,12 @@ func (s *hydrateSession) searchDeezerISRCTier() {
 		return
 	}
 	s.deezerISRC = isrc
-	// Bypass exploratory MB budget for final ISRC verification if context time remains.
-	isrcRes, err := s.mb.SearchMusicBrainz(withMBBudgetBypass(s.ctx), SearchParams{ISRC: s.deezerISRC})
+	candidate, err := s.lookupByISRC(s.deezerISRC)
 	if err != nil {
 		s.mb.logger.Printf("MusicBrainz ISRC lookup (via Deezer %s) failed: %v", s.deezerISRC, err)
 		return
 	}
-	if candidate := selectBestRecording(isrcRes, s.rankTrack, &s.mb.cleaner); candidate != nil {
+	if candidate != nil {
 		s.bestResult = candidate
 		s.lastErr = nil
 	}
@@ -460,7 +406,7 @@ func (s *hydrateSession) buildResult() (*models.Track, error) {
 		return nil, s.parentCtx.Err()
 	}
 
-	if s.bestResult == nil && len(s.fallbackCandidates) > 0 && s.ctx.Err() == nil {
+	if s.bestResult == nil && len(s.fallbackCandidates) > 0 && s.parentCtx.Err() == nil {
 		if bestFallback := selectBestRecording(s.fallbackCandidates, s.rankTrack, &s.mb.cleaner); bestFallback != nil {
 			s.bestResult = bestFallback
 			s.lastErr = nil
@@ -551,10 +497,11 @@ func HydrateTrackContext(parentCtx context.Context, mb *Service, track models.Tr
 
 	// Tier 1: ISRC-only lookup (ISRCs uniquely identify recordings regardless of script/language).
 	if track.ISRC != "" {
-		s.runSearch(withMBBudgetBypass(ctx), SearchParams{ISRC: track.ISRC}, s.rankTrack)
-		if s.bestResult == nil && s.lastErr != nil {
-			mb.logger.Printf("ISRC lookup failed for %s, falling back to full query: %v", track.ISRC, s.lastErr)
-			s.lastErr = nil
+		cand, err := s.lookupByISRC(track.ISRC)
+		if err != nil {
+			mb.logger.Printf("ISRC lookup failed for %s, falling back to full query: %v", track.ISRC, err)
+		} else if cand != nil {
+			s.bestResult = cand
 		}
 	}
 

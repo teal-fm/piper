@@ -48,6 +48,10 @@ func (s *Service) pickBestReleaseForTracklist(releases []Release, album string) 
 }
 
 func (s *Service) pickBestPhoneticRelease(releases []Release, album string) *Release {
+	queries := buildPhoneticQueries(album, &s.cleaner, true)
+	if len(queries) == 0 {
+		return nil
+	}
 	type scoredRelease struct {
 		idx      int
 		sim      float64
@@ -58,8 +62,8 @@ func (s *Service) pickBestPhoneticRelease(releases []Release, album string) *Rel
 	maxSim := 0.0
 	for i := range releases {
 		r := &releases[i]
-		sim := matchReleasePhonetically(album, r.Title, &s.cleaner)
-		if sim < 0.78 {
+		sim, threshold := scorePhoneticTitleMatch(queries, r.Title, &s.cleaner, true)
+		if sim < threshold || sim < 0.78 {
 			continue
 		}
 		if sim > maxSim {
@@ -144,13 +148,6 @@ func collectReleaseTracks(rel *releaseLookupResponse, attachMeta *Release, prefe
 		}
 	}
 	return recs
-}
-
-func formatLuceneTerm(field, val string) string {
-	if isValidLuceneIdentifier(val) {
-		return field + ":" + val
-	}
-	return fmt.Sprintf(`%s:"%s"`, field, escapeLuceneQuoted(val))
 }
 
 // GetReleaseRecordingsByArtistAndAlbum finds the best matching MusicBrainz

@@ -271,3 +271,401 @@ func TestGetBestReleaseStep1PrefersOfficialOverUntagged(t *testing.T) {
 		t.Fatalf("got release=%+v, want rel-official", got)
 	}
 }
+
+func TestSelectBestRecording(t *testing.T) {
+	c := NewMetadataCleaner()
+
+	t.Run("prefers studio over demo with higher lucene score", func(t *testing.T) {
+		recs := []Recording{
+			{
+				ID:     "demo-id",
+				Title:  "Expo ’86 (demo)",
+				Score:  100,
+				Length: 210000,
+				Releases: []Release{{
+					ID:     "rel-demo",
+					Title:  "Transatlanticism Demos",
+					Status: "Official",
+				}},
+			},
+			{
+				ID:     "studio-id",
+				Title:  "Expo ’86",
+				Score:  95,
+				Length: 251000,
+				Releases: []Release{{
+					ID:     "rel-studio",
+					Title:  "Transatlanticism",
+					Status: "Official",
+					ReleaseGroup: &ReleaseGroup{
+						PrimaryType: "Album",
+					},
+				}},
+			},
+		}
+		got := selectBestRecording(recs, models.Track{
+			Name:       "Expo '86",
+			Album:      "Transatlanticism",
+			DurationMs: 251000,
+		}, c)
+		if got == nil || got.ID != "studio-id" {
+			t.Fatalf("got %+v, want studio-id", got)
+		}
+	})
+
+	t.Run("prefers official album over bootleg", func(t *testing.T) {
+		recs := []Recording{
+			{
+				ID:    "bootleg-id",
+				Title: "Owner of a Lonely Heart",
+				Score: 100,
+				Releases: []Release{{
+					ID:     "rel-boot",
+					Title:  "Live 1994",
+					Status: "Bootleg",
+				}},
+			},
+			{
+				ID:    "official-id",
+				Title: "Owner of a Lonely Heart",
+				Score: 100,
+				Releases: []Release{{
+					ID:     "rel-90125",
+					Title:  "90125",
+					Status: "Official",
+					ReleaseGroup: &ReleaseGroup{
+						PrimaryType: "Album",
+					},
+				}},
+			},
+		}
+		got := selectBestRecording(recs, models.Track{
+			Name:  "Owner of a Lonely Heart",
+			Album: "90125 (Deluxe Version)",
+		}, c)
+		if got == nil || got.ID != "official-id" {
+			t.Fatalf("got %+v, want official-id", got)
+		}
+	})
+
+	t.Run("rejects low score matches", func(t *testing.T) {
+		recs := []Recording{
+			{ID: "low-id", Title: "Wrong Song", Score: 60},
+		}
+		got := selectBestRecording(recs, models.Track{Name: "Right Song"}, c)
+		if got != nil {
+			t.Fatalf("expected nil for low score, got %+v", got)
+		}
+	})
+
+	t.Run("studio recording with ISRCs and many releases beats bootleg rehearsals and remix", func(t *testing.T) {
+		manyReleases := make([]Release, 25)
+		for i := range manyReleases {
+			manyReleases[i] = Release{
+				ID:     "rel-comp",
+				Title:  "80s Compilation",
+				Status: "Official",
+				ReleaseGroup: &ReleaseGroup{
+					PrimaryType:    "Album",
+					SecondaryTypes: []string{"Compilation"},
+				},
+			}
+		}
+		recs := []Recording{
+			{
+				ID:     "rehearsal-bootleg",
+				Title:  "Owner of a Lonely Heart",
+				Score:  100,
+				Length: 429000,
+				Releases: []Release{{
+					ID:     "rel-reh",
+					Title:  "90125 Rehearsals",
+					Status: "Bootleg",
+					ReleaseGroup: &ReleaseGroup{
+						PrimaryType:    "Album",
+						SecondaryTypes: []string{"Live"},
+					},
+				}},
+			},
+			{
+				ID:     "extended-remix",
+				Title:  "Owner of a Lonely Heart (extended remix)",
+				Score:  80,
+				Length: 425000,
+				ISRCs:  []string{"USAT20000001"},
+				Releases: []Release{{
+					ID:     "rel-90125-remix",
+					Title:  "90125",
+					Status: "Official",
+					ReleaseGroup: &ReleaseGroup{
+						PrimaryType: "Album",
+					},
+				}},
+			},
+			{
+				ID:       "studio-yes",
+				Title:    "Owner of a Lonely Heart",
+				Score:    67,
+				Length:   267066,
+				ISRCs:    []string{"USAT20100001", "USAT20100002", "USAT20100003", "USAT20100004", "USAT20100005", "USAT20100006", "USAT20100007", "USAT20100008"},
+				Releases: manyReleases,
+			},
+		}
+		got := selectBestRecording(recs, models.Track{
+			Name:  "Owner of a Lonely Heart",
+			Album: "90125 (Deluxe Version)",
+		}, c)
+		if got == nil || got.ID != "studio-yes" {
+			t.Fatalf("got %+v, want studio-yes", got)
+		}
+	})
+
+	t.Run("studio recording beats video, live disambiguation, and 0-ISRC duplicate", func(t *testing.T) {
+		manyReleases := make([]Release, 25)
+		manyReleases[0] = Release{
+			ID:     "rel-so",
+			Title:  "So",
+			Status: "Official",
+			ReleaseGroup: &ReleaseGroup{
+				PrimaryType: "Album",
+			},
+		}
+		for i := 1; i < len(manyReleases); i++ {
+			manyReleases[i] = Release{
+				ID:     "rel-other",
+				Title:  "Before Us: A Brief History",
+				Status: "Official",
+				ReleaseGroup: &ReleaseGroup{
+					PrimaryType:    "Album",
+					SecondaryTypes: []string{"Compilation"},
+				},
+			}
+		}
+		recs := []Recording{
+			{
+				ID:     "video-rec",
+				Title:  "Sledgehammer",
+				Video:  true,
+				Score:  100,
+				Length: 347000,
+				Releases: []Release{{
+					ID:     "rel-vid",
+					Title:  "So",
+					Status: "Official",
+					ReleaseGroup: &ReleaseGroup{
+						PrimaryType: "Album",
+					},
+				}},
+			},
+			{
+				ID:     "unmerged-dup",
+				Title:  "Sledgehammer",
+				Score:  100,
+				Length: 390000,
+				Releases: []Release{{
+					ID:     "rel-dup",
+					Title:  "So",
+					Status: "Official",
+					ReleaseGroup: &ReleaseGroup{
+						PrimaryType: "Album",
+					},
+				}},
+			},
+			{
+				ID:             "live-athens",
+				Title:          "Sledgehammer",
+				Disambiguation: "live, 1987-10: Lycabettus Theatre, Athens, Greece",
+				Score:          92,
+				Length:         306786,
+				ISRCs:          []string{"GBAAA8700001"},
+				Releases: []Release{{
+					ID:     "rel-live",
+					Title:  "Live in Athens 1987",
+					Status: "Official",
+					ReleaseGroup: &ReleaseGroup{
+						PrimaryType:    "Album",
+						SecondaryTypes: []string{"Live"},
+					},
+				}},
+			},
+			{
+				ID:       "studio-pg",
+				Title:    "Sledgehammer",
+				Score:    78,
+				Length:   314933,
+				ISRCs:    []string{"GBAAA8600001", "GBAAA8600002"},
+				Releases: manyReleases,
+			},
+		}
+		got := selectBestRecording(recs, models.Track{
+			Name:  "Sledgehammer",
+			Album: "So (Remastered)",
+		}, c)
+		if got == nil || got.ID != "studio-pg" {
+			t.Fatalf("got %+v, want studio-pg", got)
+		}
+	})
+
+	t.Run("prefers requested instrumental variant over vocal", func(t *testing.T) {
+		recs := []Recording{
+			{
+				ID:    "vocal-rec",
+				Title: "Life Will Change",
+				Score: 100,
+			},
+			{
+				ID:    "inst-rec",
+				Title: "Life Will Change -instrumental version-",
+				Score: 95,
+			},
+		}
+		got := selectBestRecording(recs, models.Track{
+			Name: "Life Will Change - instrumental version",
+		}, c)
+		if got == nil || got.ID != "inst-rec" {
+			t.Fatalf("got %+v, want inst-rec", got)
+		}
+	})
+}
+
+func TestNormalizeTitleForMatch(t *testing.T) {
+	tests := []struct {
+		name string
+		a    string
+		b    string
+	}{
+		{name: "fullwidth plus and space", a: "マルゲリータ　＋　アイナ", b: "マルゲリータ + アイナ"},
+		{name: "fullwidth bang", a: "再見！我的愛人", b: "再見!我的愛人"},
+		{name: "curly quotes", a: "Expo ’86 “Live”", b: `Expo '86 "Live"`},
+		{name: "cjk corner brackets", a: "『ペルソナ5』オリジナル", b: "「ペルソナ5」オリジナル"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if gotA, gotB := normalizeTitleForMatch(tt.a), normalizeTitleForMatch(tt.b); gotA != gotB {
+				t.Errorf("normalizeTitleForMatch(%q)=%q != normalizeTitleForMatch(%q)=%q", tt.a, gotA, tt.b, gotB)
+			}
+		})
+	}
+}
+
+func TestMatchesExpectedAlbum(t *testing.T) {
+	c := NewMetadataCleaner()
+	tests := []struct {
+		name     string
+		release  string
+		expected string
+		want     bool
+	}{
+		{name: "exact match", release: "90125", expected: "90125 (Deluxe Version)", want: true},
+		{name: "deluxe edition paren", release: "90125 (Deluxe Version)", expected: "90125", want: true},
+		{name: "bracketed remaster", release: "90125 [2004 Remaster]", expected: "90125", want: true},
+		{name: "rejects rehearsals", release: "90125 Rehearsals", expected: "90125 (Deluxe Version)", want: false},
+		{name: "rejects demos", release: "Transatlanticism Demos", expected: "Transatlanticism", want: false},
+		{name: "rejects So Alive", release: "So Alive", expected: "So (Remastered)", want: false},
+		{name: "rejects Drumless Edition", release: "Random Access Memories (Drumless Edition)", expected: "Random Access Memories", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matcher := newAlbumMatcher(tt.expected, c)
+			if got := matcher.matches(tt.release); got != tt.want {
+				t.Errorf("newAlbumMatcher(%q).matches(%q) = %v, want %v", tt.expected, tt.release, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestGetBestReleaseOfficialCompilationBeforeUntagged(t *testing.T) {
+	s := newTestMBService(nil)
+	releases := []Release{
+		{
+			ID:           "rel-allee",
+			Title:        "Allee Willis",
+			Date:         "1980",
+			Country:      "US",
+			Status:       "",
+			ReleaseGroup: &ReleaseGroup{ID: "rg-allee", Title: "Allee Willis", PrimaryType: "Album"},
+		},
+		{
+			ID:           "rel-best",
+			Title:        "The Best of Earth, Wind & Fire, Vol. 1",
+			Date:         "1978-11",
+			Country:      "US",
+			Status:       "Official",
+			ReleaseGroup: &ReleaseGroup{ID: "rg-best", Title: "The Best of Earth, Wind & Fire, Vol. 1", PrimaryType: "Album", SecondaryTypes: []string{"Compilation"}},
+		},
+	}
+
+	got := s.GetBestRelease(releases, "September", "The Best of Earth, Wind & Fire, Vol. 1")
+	if got == nil || got.ID != "rel-best" {
+		t.Fatalf("got release=%+v, want rel-best", got)
+	}
+
+	gotNoExpected := s.GetBestRelease([]Release{
+		{
+			ID:           "rel-untagged",
+			Title:        "Untagged Promo",
+			Date:         "1978",
+			Country:      "US",
+			Status:       "",
+			ReleaseGroup: &ReleaseGroup{ID: "rg-1", PrimaryType: "Album"},
+		},
+		{
+			ID:           "rel-official",
+			Title:        "Official Studio Album",
+			Date:         "1979",
+			Country:      "US",
+			Status:       "Official",
+			ReleaseGroup: &ReleaseGroup{ID: "rg-2", PrimaryType: "Album"},
+		},
+	}, "Some Song", "")
+	if gotNoExpected == nil || gotNoExpected.ID != "rel-official" {
+		t.Fatalf("got release=%+v, want rel-official before untagged", gotNoExpected)
+	}
+}
+
+func TestMatchesExpectedAlbumPunctuationAndCrossScript(t *testing.T) {
+	c := NewMetadataCleaner()
+	tests := []struct {
+		name     string
+		relTitle string
+		expected string
+		want     bool
+	}{
+		{
+			name:     "punctuation folding colon",
+			relTitle: "FINAL FANTASY VII: Original Soundtrack",
+			expected: "FINAL FANTASY VII Original Soundtrack",
+			want:     true,
+		},
+		{
+			name:     "cross-script cyrillic to latin",
+			relTitle: "Группа крови",
+			expected: "Gruppa Krovi",
+			want:     true,
+		},
+		{
+			name:     "cross-script katakana to latin",
+			relTitle: "アイドル",
+			expected: "Aidoru",
+			want:     true,
+		},
+		{
+			name:     "unrelated album returns false",
+			relTitle: "Completely Different Album",
+			expected: "FINAL FANTASY VII Original Soundtrack",
+			want:     false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			matcher := newAlbumMatcher(tt.expected, c)
+			got := matcher.matches(tt.relTitle)
+			if got != tt.want {
+				t.Errorf("newAlbumMatcher(%q).matches(%q) = %v, want %v", tt.expected, tt.relTitle, got, tt.want)
+			}
+		})
+	}
+}

@@ -238,7 +238,7 @@ func TestSyncListensDeduplicatesWhenMappingChanges(t *testing.T) {
 	hydrations := 0
 	for range mappings {
 		service := testService(database, server, nil)
-		service.hydrateTrack = func(models.Track) (*models.Track, error) {
+		service.hydrateTrack = func(context.Context, models.Track) (*models.Track, error) {
 			hydrations++
 			return nil, nil
 		}
@@ -531,7 +531,7 @@ func TestSyncListensDeduplicatesWhenHydrationChanges(t *testing.T) {
 
 	service := testService(database, server, nil)
 	attempts := 0
-	service.hydrateTrack = func(track models.Track) (*models.Track, error) {
+	service.hydrateTrack = func(_ context.Context, track models.Track) (*models.Track, error) {
 		attempts++
 		if attempts == 1 {
 			return nil, errors.New("temporary MusicBrainz failure")

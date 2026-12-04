@@ -134,13 +134,12 @@ type ArtistSearchResponse struct {
 }
 
 type SearchParams struct {
-	Track     string
-	Artist    string
-	ArtistID  string
-	Release   string
-	ISRC      string
-	RawTrack  bool
-	RawArtist bool
+	Track    string
+	Artist   string
+	ArtistID string
+	Release  string
+	ISRC     string
+	RawTrack bool
 }
 
 const (
@@ -149,7 +148,10 @@ const (
 	defaultCacheTTL      = 1 * time.Hour
 )
 
-var errMBBudgetExhausted = errors.New("MusicBrainz request budget exhausted")
+var (
+	errMBBudgetExhausted = errors.New("MusicBrainz request budget exhausted")
+	errMBLimiterDeadline = errors.New("MusicBrainz rate limiter deadline exceeded")
+)
 
 type budgetKey struct{}
 type budgetBypassKey struct{}
@@ -227,6 +229,13 @@ func NewMusicBrainzService(_ *db.DB) *Service {
 	}
 }
 
+// SetHTTPTransport overrides the HTTP RoundTripper used by API requests.
+func (s *Service) SetHTTPTransport(rt http.RoundTripper) {
+	if s != nil && rt != nil {
+		s.httpClient.Transport = rt
+	}
+}
+
 func generateCacheKey(params SearchParams) string {
 	key := fmt.Sprintf("track=%s&artist=%s&release=%s&isrc=%s",
 		url.QueryEscape(params.Track),
@@ -238,9 +247,6 @@ func generateCacheKey(params SearchParams) string {
 	}
 	if params.RawTrack {
 		key += "&raw=1"
-	}
-	if params.RawArtist {
-		key += "&rawart=1"
 	}
 	return key
 }
@@ -257,6 +263,13 @@ func isValidLuceneIdentifier(id string) bool {
 	return !strings.ContainsAny(id, " \t\r\n\"\\:()[]{}!^~*?+&|/")
 }
 
+func formatLuceneTerm(field, val string) string {
+	if isValidLuceneIdentifier(val) {
+		return field + ":" + val
+	}
+	return fmt.Sprintf(`%s:"%s"`, field, escapeLuceneQuoted(val))
+}
+
 func buildSearchQuery(params SearchParams) string {
 	var queryParts []string
 	if params.ISRC != "" {
@@ -266,11 +279,7 @@ func buildSearchQuery(params SearchParams) string {
 		queryParts = append(queryParts, fmt.Sprintf(`recording:"%s"`, escapeLuceneQuoted(params.Track)))
 	}
 	if params.ArtistID != "" {
-		if isValidLuceneIdentifier(params.ArtistID) {
-			queryParts = append(queryParts, "arid:"+params.ArtistID)
-		} else {
-			queryParts = append(queryParts, fmt.Sprintf(`arid:"%s"`, escapeLuceneQuoted(params.ArtistID)))
-		}
+		queryParts = append(queryParts, formatLuceneTerm("arid", params.ArtistID))
 	} else if params.Artist != "" {
 		queryParts = append(queryParts, fmt.Sprintf(`artist:"%s"`, escapeLuceneQuoted(params.Artist)))
 	}
@@ -341,6 +350,9 @@ func (s *Service) doRequestWithRetry(ctx context.Context, endpoint string) (*htt
 	var lastErr error
 	for attempt := range maxRetryAttempts {
 		if err := s.limiter.Wait(ctx); err != nil {
+			if ctx.Err() == nil {
+				return nil, fmt.Errorf("%w: %v", errMBLimiterDeadline, err)
+			}
 			return nil, fmt.Errorf("rate limiter error: %w", err)
 		}
 
@@ -392,6 +404,8 @@ func decodeBoundedJSON(resp *http.Response, endpoint, serviceName string, out an
 	if lr.N <= 0 {
 		return fmt.Errorf("%s response from %s exceeded %d bytes", serviceName, endpoint, maxHTTPResponseBytes)
 	}
+	// Drain trailing whitespace/tail so HTTP/1.1 keep-alive connections can be reused.
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 512))
 	return nil
 }
 
@@ -483,6 +497,9 @@ func (s *Service) SearchArtistMBIDs(ctx context.Context, artistName string) ([]s
 		}
 	}
 
+	if err := ctx.Err(); err != nil && len(ids) == 0 {
+		return nil, err
+	}
 	s.artistIDCache.set(cacheKey, slices.Clone(ids))
 	return ids, nil
 }
@@ -545,11 +562,7 @@ func (s *Service) SearchMusicBrainz(ctx context.Context, params SearchParams) ([
 	} else {
 		params.Track, _ = s.cleaner.CleanRecording(params.Track)
 	}
-	if params.RawArtist {
-		params.Artist = strings.TrimSpace(s.cleaner.StripArtistTopicSuffix(params.Artist))
-	} else {
-		params.Artist, _ = s.cleaner.CleanArtist(params.Artist)
-	}
+	params.Artist, _ = s.cleaner.CleanArtist(params.Artist)
 	params.Release, _ = s.cleaner.CleanRelease(params.Release)
 	params.ArtistID = strings.TrimSpace(params.ArtistID)
 	params.ISRC = strings.TrimSpace(params.ISRC)

@@ -48,8 +48,7 @@ type Service struct {
 	apiURL             string
 	userAgent          string
 	musicBrainzService *musicbrainz.Service
-	hydrateTrack       func(models.Track) (*models.Track, error)
-	hydrateTrackCtx    func(context.Context, models.Track) (*models.Track, error)
+	hydrateTrack       func(context.Context, models.Track) (*models.Track, error)
 	atprotoService     *atprotoauth.AuthService
 	playingNowService  playingNowPublisher
 
@@ -103,7 +102,7 @@ func NewService(database *db.DB, apiURL, userAgent string, musicBrainzService *m
 		logger:             log.New(os.Stdout, "listenbrainz: ", log.LstdFlags|log.Lmsgprefix),
 	}
 	if musicBrainzService != nil {
-		service.hydrateTrackCtx = func(ctx context.Context, track models.Track) (*models.Track, error) {
+		service.hydrateTrack = func(ctx context.Context, track models.Track) (*models.Track, error) {
 			return musicbrainz.HydrateTrackContext(ctx, musicBrainzService, track)
 		}
 	}
@@ -361,16 +360,8 @@ func (s *Service) syncListens(ctx context.Context, user *models.User) error {
 		if len(track.Artist) > 0 {
 			artistName = track.Artist[0].Name
 		}
-		if track.RecordingMBID == nil && (s.hydrateTrack != nil || s.hydrateTrackCtx != nil) {
-			var (
-				hydrated *models.Track
-				err      error
-			)
-			if s.hydrateTrack != nil {
-				hydrated, err = s.hydrateTrack(track)
-			} else {
-				hydrated, err = s.hydrateTrackCtx(ctx, track)
-			}
+		if track.RecordingMBID == nil && s.hydrateTrack != nil {
+			hydrated, err := s.hydrateTrack(ctx, track)
 			if err != nil {
 				s.logger.Printf("Could not hydrate %s by %s: %v", track.Name, artistName, err)
 			} else if hydrated != nil {

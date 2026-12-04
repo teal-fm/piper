@@ -117,7 +117,6 @@ func foldAlbumPunctuation(s string) string {
 }
 
 type albumMatcher struct {
-	expectedNorm  string
 	targets       []string
 	foldedTargets []string
 	latinQueries  map[string][]phoneticQuery
@@ -132,16 +131,12 @@ func newAlbumMatcher(album string, cleaner *MetadataCleaner) *albumMatcher {
 		cleaned, _ = cleaner.CleanRelease(album)
 	}
 	cleanedNorm := normalizeTitleForMatch(cleaned)
-	return newAlbumMatcherFromNorms(expectedNorm, cleanedNorm, cleaner)
-}
 
-func newAlbumMatcherFromNorms(expectedNorm, cleanedExpectedNorm string, cleaner *MetadataCleaner) *albumMatcher {
 	m := &albumMatcher{
-		expectedNorm: expectedNorm,
-		cleaner:      cleaner,
-		cache:        make(map[string]bool),
+		cleaner: cleaner,
+		cache:   make(map[string]bool),
 	}
-	for _, t := range []string{expectedNorm, cleanedExpectedNorm} {
+	for _, t := range []string{expectedNorm, cleanedNorm} {
 		if t == "" || slices.Contains(m.targets, t) {
 			continue
 		}
@@ -186,6 +181,7 @@ func (m *albumMatcher) matchesUncached(releaseTitle string) bool {
 
 	relIsLatin := isMostlyLatin(releaseTitle)
 	relIsNonLatin := hasPhoneticNonLatin(releaseTitle)
+	var relQueries []phoneticQuery
 
 	for i, target := range m.targets {
 		if relNorm == target || cleanedRelNorm == target {
@@ -202,16 +198,15 @@ func (m *albumMatcher) matchesUncached(releaseTitle string) bool {
 				}
 			}
 		} else if hasPhoneticNonLatin(target) && relIsLatin {
-			if matchReleasePhonetically(releaseTitle, target, m.cleaner) >= 0.80 {
+			if relQueries == nil {
+				relQueries = buildPhoneticQueries(releaseTitle, m.cleaner, true)
+			}
+			if sim, thresh := scorePhoneticTitleMatch(relQueries, target, m.cleaner, true); sim >= thresh && sim >= 0.80 {
 				return true
 			}
 		}
 	}
 	return false
-}
-
-func matchesExpectedAlbum(releaseTitle, expectedNorm, cleanedExpectedNorm string, cleaner *MetadataCleaner) bool {
-	return newAlbumMatcherFromNorms(expectedNorm, cleanedExpectedNorm, cleaner).matchesUncached(releaseTitle)
 }
 
 func durationDiffMs(trackMs, lengthMs int64) (int64, bool) {
@@ -269,6 +264,13 @@ func containsAllVariants(have, want []string) bool {
 		}
 	}
 	return true
+}
+
+func variantsCompatible(have, want []string) bool {
+	if len(want) == 0 {
+		return len(have) == 0
+	}
+	return containsAllVariants(have, want)
 }
 
 type recordingReleaseSummary struct {
@@ -483,10 +485,59 @@ func isLowConfidenceRecording(r *Recording, track models.Track, cleaner *Metadat
 	if !summary.hasOfficialNonCompNonLive && !summary.matchesAlbum {
 		return true
 	}
-	if len(r.ISRCs) == 0 && matcher.expectedNorm != "" && !summary.matchesAlbum && !hasPhoneticNonLatin(r.Title) {
+	if len(r.ISRCs) == 0 && len(matcher.targets) > 0 && !summary.matchesAlbum && !hasPhoneticNonLatin(r.Title) {
 		return true
 	}
 	return false
+}
+
+func qualifiesReleaseScopedCandidate(relRes []Recording, rankTrack models.Track, cleaner *MetadataCleaner) *Recording {
+	withISRC := make([]Recording, 0, len(relRes))
+	for i := range relRes {
+		if len(relRes[i].ISRCs) > 0 {
+			withISRC = append(withISRC, relRes[i])
+		}
+	}
+	if len(withISRC) == 0 {
+		return nil
+	}
+
+	candidate := selectBestRecording(withISRC, rankTrack, cleaner)
+	if candidate == nil {
+		return nil
+	}
+
+	candNorm := normalizeTitleForMatch(candidate.Title)
+	displayNorm := normalizeTitleForMatch(rankTrack.Name)
+	cleanedDisplay := rankTrack.Name
+	if cleaner != nil {
+		cleanedDisplay, _ = cleaner.CleanRecording(rankTrack.Name)
+	}
+	cleanedDisplayNorm := normalizeTitleForMatch(cleanedDisplay)
+	if candNorm == "" || (candNorm != displayNorm && (cleanedDisplayNorm == "" || candNorm != cleanedDisplayNorm)) {
+		return nil
+	}
+
+	matcher := newAlbumMatcher(rankTrack.Album, cleaner)
+	albumMatched := false
+	for i := range candidate.Releases {
+		rel := &candidate.Releases[i]
+		if rel.Status == "Official" && matcher.matches(rel.Title) {
+			albumMatched = true
+			break
+		}
+	}
+	if !albumMatched {
+		return nil
+	}
+
+	if diff, ok := durationDiffMs(rankTrack.DurationMs, int64(candidate.Length)); ok && diff > 15000 {
+		return nil
+	}
+	if isLowConfidenceRecording(candidate, rankTrack, cleaner) {
+		return nil
+	}
+	return candidate
 }
 
 // GetBestRelease selects the 'best' release from a list based on specific criteria.
@@ -525,67 +576,49 @@ func (s *Service) GetBestRelease(releases []Release, trackTitle string, expected
 		return releases[i].ID < releases[j].ID
 	})
 
-	matcher := newAlbumMatcher(expectedAlbum, &s.cleaner)
+	pickFirst := func(pred func(*Release) bool) *Release {
+		for i := range releases {
+			if pred(&releases[i]) {
+				return &releases[i]
+			}
+		}
+		return nil
+	}
 
-	// 1. If we have an expected album name, prefer Official studio album, then
-	// untagged album, then any Official release (e.g. Greatest Hits compilation).
+	matcher := newAlbumMatcher(expectedAlbum, &s.cleaner)
 	if len(matcher.targets) > 0 {
 		for _, requireOfficialStatus := range []bool{true, false} {
-			for i := range releases {
-				release := &releases[i]
-				if matcher.matches(release.Title) && isOfficialAlbum(release) &&
-					(!requireOfficialStatus || release.Status == "Official") {
-					return release
-				}
+			if r := pickFirst(func(rel *Release) bool {
+				return matcher.matches(rel.Title) && isOfficialAlbum(rel) && (!requireOfficialStatus || rel.Status == "Official")
+			}); r != nil {
+				return r
 			}
 		}
-		for i := range releases {
-			release := &releases[i]
-			if matcher.matches(release.Title) && release.Status == "Official" {
-				return release
-			}
+		if r := pickFirst(func(rel *Release) bool {
+			return matcher.matches(rel.Title) && rel.Status == "Official"
+		}); r != nil {
+			return r
 		}
 	}
 
-	// 2. Oldest official album release where country is 'XW' or 'US' and title != trackTitle.
-	for _, requireOfficialStatus := range []bool{true, false} {
-		for i := range releases {
-			release := &releases[i]
-			if (release.Country == "XW" || release.Country == "US") && release.Title != trackTitle && isOfficialAlbum(release) &&
-				(!requireOfficialStatus || release.Status == "Official") {
-				return release
-			}
-		}
-	}
-
-	// 3. Oldest official album release where title != trackTitle.
-	for _, requireOfficialStatus := range []bool{true, false} {
-		for i := range releases {
-			release := &releases[i]
-			if release.Title != trackTitle && isOfficialAlbum(release) &&
-				(!requireOfficialStatus || release.Status == "Official") {
-				return release
+	isXWOrUS := func(rel *Release) bool { return rel.Country == "XW" || rel.Country == "US" }
+	for _, countryFiltered := range []bool{true, false} {
+		for _, requireOfficialStatus := range []bool{true, false} {
+			if r := pickFirst(func(rel *Release) bool {
+				return (!countryFiltered || isXWOrUS(rel)) && rel.Title != trackTitle && isOfficialAlbum(rel) &&
+					(!requireOfficialStatus || rel.Status == "Official")
+			}); r != nil {
+				return r
 			}
 		}
 	}
-
-	// 4. Oldest official release (any type) where title != trackTitle.
-	for i := range releases {
-		release := &releases[i]
-		if release.Title != trackTitle && release.Status == "Official" {
-			return release
-		}
+	if r := pickFirst(func(rel *Release) bool { return rel.Title != trackTitle && rel.Status == "Official" }); r != nil {
+		return r
+	}
+	if r := pickFirst(func(rel *Release) bool { return rel.Title != trackTitle }); r != nil {
+		return r
 	}
 
-	// 5. Any release where title != trackTitle.
-	for i := range releases {
-		release := &releases[i]
-		if release.Title != trackTitle {
-			return release
-		}
-	}
-
-	// 6. Oldest release overall.
 	s.logger.Printf("Could not find a suitable release for '%s', picking oldest: '%s' (%s)", trackTitle, releases[0].Title, releases[0].ID)
 	r := releases[0]
 	return &r

@@ -326,6 +326,22 @@ func TestPhoneticFalsePositivesAndEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("cross-variant live request does not match instrumental recording", func(t *testing.T) {
+		recs := []Recording{
+			{ID: "rec-inst", Title: "君は天然色 (Instrumental)", Length: 301000},
+			{ID: "rec-live", Title: "君は天然色 (Live)", Length: 301000},
+		}
+		got := matchRecordingPhonetically(recs, models.Track{Name: "Kimi wa Tennenshoku (Live)"}, c)
+		if got == nil || got.ID != "rec-live" {
+			t.Fatalf("got %+v, want rec-live", got)
+		}
+
+		onlyInst := recs[:1]
+		if got := matchRecordingPhonetically(onlyInst, models.Track{Name: "Kimi wa Tennenshoku (Live)"}, c); got != nil {
+			t.Fatalf("expected nil when only conflicting instrumental exists, got %+v", got)
+		}
+	})
+
 	t.Run("matchesExpectedAlbum strips release editions on cross-script albums", func(t *testing.T) {
 		matcher := newAlbumMatcher("Arubamu", c)
 		if !matcher.matches("アルバム (Deluxe Edition)") {

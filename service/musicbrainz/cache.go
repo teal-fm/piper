@@ -72,7 +72,18 @@ func (c *ttlCache[V]) set(key string, val V) {
 		return
 	}
 
-	// Evict any already-expired entry at the LRU tail first, then oldest entries if at capacity.
+	// Opportunistically trim expired tail entries, then evict oldest-used while at capacity.
+	for range 8 {
+		back := c.order.Back()
+		if back == nil {
+			break
+		}
+		tail := back.Value.(*cacheItem[V])
+		if now.Before(tail.expiresAt) {
+			break
+		}
+		c.removeItem(tail)
+	}
 	for len(c.items) >= c.maxSize {
 		back := c.order.Back()
 		if back == nil {

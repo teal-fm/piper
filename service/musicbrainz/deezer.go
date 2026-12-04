@@ -54,61 +54,61 @@ func (s *Service) fetchDeezerJSON(ctx context.Context, endpoint string, out any)
 	return decodeBoundedJSON(resp, endpoint, "Deezer", out)
 }
 
-func stripDualScriptTrailingParen(s string) (string, bool) {
-	prefix, inner, ok := splitTrailingParenPair(s)
-	if !ok {
-		return "", false
+func (s *Service) deezerTitleForms(raw string) []string {
+	var forms []string
+	add := func(v string) {
+		norm := normalizeTitleForMatch(v)
+		if norm == "" {
+			return
+		}
+		for _, existing := range forms {
+			if existing == norm {
+				return
+			}
+		}
+		forms = append(forms, norm)
 	}
 
-	prefixHasLatin, prefixHasNonLatin := classifyScriptLetters(prefix)
-	innerHasLatin, innerHasNonLatin := classifyScriptLetters(inner)
-
-	if prefixHasLatin && !prefixHasNonLatin && innerHasNonLatin && !innerHasLatin {
-		return prefix, true
+	add(raw)
+	if cleaned, changed := s.cleaner.CleanRecording(raw); changed {
+		add(cleaned)
 	}
-	if prefixHasNonLatin && innerHasLatin && !innerHasNonLatin && !unwantedVariantRegexp.MatchString(normalizeTitleForMatch(inner)) {
-		return prefix, true
+	if stripped, ok := s.cleaner.StripTrailingLatinParen(raw); ok {
+		add(stripped)
 	}
-	return "", false
+	if stripped, ok := s.cleaner.StripTrailingNonLatinParen(raw); ok {
+		add(stripped)
+	}
+	if native, ok := s.cleaner.ExtractTrailingNativeTitle(raw); ok {
+		add(native)
+	}
+	return forms
 }
 
 func (s *Service) matchesDeezerCandidate(item deezerSearchTrack, trackName, artistName, cleanedArtist string, durationMs int64) bool {
 	itemTitleNorm := normalizeTitleForMatch(item.Title)
-	cleanedItemTitle, _ := s.cleaner.CleanRecording(item.Title)
-	cleanedItemTitleNorm := normalizeTitleForMatch(cleanedItemTitle)
-
 	trackNorm := normalizeTitleForMatch(trackName)
-	cleanedTrack, _ := s.cleaner.CleanRecording(trackName)
-	cleanedTrackNorm := normalizeTitleForMatch(cleanedTrack)
 
 	requestedVariants := extractNormalizedVariants(trackNorm)
 	itemVariants := extractNormalizedVariants(itemTitleNorm)
-	if len(requestedVariants) == 0 && len(itemVariants) > 0 {
-		return false
-	}
-	if len(requestedVariants) > 0 && !containsAllVariants(itemVariants, requestedVariants) {
+	if !variantsCompatible(itemVariants, requestedVariants) {
 		return false
 	}
 
-	titleForms := func(raw string) (dual, trailingNative string) {
-		if stripped, ok := stripDualScriptTrailingParen(raw); ok {
-			dual = normalizeTitleForMatch(stripped)
+	itemForms := s.deezerTitleForms(item.Title)
+	trackForms := s.deezerTitleForms(trackName)
+	titleMatches := false
+	for _, tf := range trackForms {
+		for _, itf := range itemForms {
+			if tf == itf {
+				titleMatches = true
+				break
+			}
 		}
-		if native, ok := s.cleaner.ExtractTrailingNativeTitle(raw); ok {
-			trailingNative = normalizeTitleForMatch(native)
+		if titleMatches {
+			break
 		}
-		return dual, trailingNative
 	}
-	dualItemNorm, nativeItemNorm := titleForms(item.Title)
-	dualTrackNorm, nativeTrackNorm := titleForms(trackName)
-
-	titleMatches := itemTitleNorm != "" && (itemTitleNorm == trackNorm ||
-		(cleanedTrackNorm != "" && itemTitleNorm == cleanedTrackNorm) ||
-		(cleanedItemTitleNorm != "" && (cleanedItemTitleNorm == trackNorm || cleanedItemTitleNorm == cleanedTrackNorm)) ||
-		(dualItemNorm != "" && (dualItemNorm == trackNorm || (cleanedTrackNorm != "" && dualItemNorm == cleanedTrackNorm))) ||
-		(dualTrackNorm != "" && (itemTitleNorm == dualTrackNorm || cleanedItemTitleNorm == dualTrackNorm)) ||
-		(nativeTrackNorm != "" && (itemTitleNorm == nativeTrackNorm || cleanedItemTitleNorm == nativeTrackNorm)) ||
-		(nativeItemNorm != "" && (nativeItemNorm == trackNorm || nativeItemNorm == cleanedTrackNorm)))
 	if !titleMatches {
 		return false
 	}

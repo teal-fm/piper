@@ -501,30 +501,6 @@ func scorePhoneticTitleMatch(queries []phoneticQuery, candidate string, cleaner 
 	return sim, threshold
 }
 
-func matchTitlePhonetically(query, candidate string, cleaner *MetadataCleaner) float64 {
-	queries := buildPhoneticQueries(query, cleaner, false)
-	if len(queries) == 0 {
-		return 0
-	}
-	sim, threshold := scorePhoneticTitleMatch(queries, candidate, cleaner, false)
-	if sim < threshold {
-		return 0
-	}
-	return sim
-}
-
-func matchReleasePhonetically(query, candidate string, cleaner *MetadataCleaner) float64 {
-	queries := buildPhoneticQueries(query, cleaner, true)
-	if len(queries) == 0 {
-		return 0
-	}
-	sim, threshold := scorePhoneticTitleMatch(queries, candidate, cleaner, true)
-	if sim < threshold {
-		return 0
-	}
-	return sim
-}
-
 func matchRecordingPhonetically(recordings []Recording, track models.Track, cleaner *MetadataCleaner) *Recording {
 	if len(recordings) == 0 {
 		return nil
@@ -536,7 +512,7 @@ func matchRecordingPhonetically(recordings []Recording, track models.Track, clea
 	}
 
 	inputNorm := normalizeTitleForMatch(track.Name)
-	requestedVariants := unwantedVariantRegexp.FindAllString(inputNorm, -1)
+	requestedVariants := extractNormalizedVariants(inputNorm)
 	inputHasVideo := videoWordRegexp.MatchString(inputNorm)
 
 	type scoredCandidate struct {
@@ -555,7 +531,8 @@ func matchRecordingPhonetically(recordings []Recording, track models.Track, clea
 
 		candNorm := normalizeTitleForMatch(r.Title)
 		disambNorm := normalizeTitleForMatch(r.Disambiguation)
-		if len(requestedVariants) == 0 && (unwantedVariantRegexp.MatchString(candNorm) || unwantedVariantRegexp.MatchString(disambNorm)) {
+		candVariants := extractNormalizedVariants(candNorm + " " + disambNorm)
+		if !variantsCompatible(candVariants, requestedVariants) {
 			continue
 		}
 

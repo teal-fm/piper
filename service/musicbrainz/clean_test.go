@@ -388,3 +388,25 @@ func TestExtractTrailingNativeTitle(t *testing.T) {
 		})
 	}
 }
+
+func TestStripTrailingNonLatinParen(t *testing.T) {
+	c := NewMetadataCleaner()
+	tests := []struct {
+		name     string
+		input    string
+		want     string
+		wantDone bool
+	}{
+		{name: "latin with korean paren", input: "Gangnam Style (강남스타일)", want: "Gangnam Style", wantDone: true},
+		{name: "latin with same-script variant unchanged", input: "Gangnam Style (Sped Up)", want: "Gangnam Style (Sped Up)", wantDone: false},
+		{name: "mixed latin+non-latin left unchanged", input: "봄날 Spring (봄)", want: "봄날 Spring (봄)", wantDone: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := c.StripTrailingNonLatinParen(tt.input)
+			if got != tt.want || ok != tt.wantDone {
+				t.Errorf("StripTrailingNonLatinParen(%q) = (%q, %v), want (%q, %v)", tt.input, got, ok, tt.want, tt.wantDone)
+			}
+		})
+	}
+}
