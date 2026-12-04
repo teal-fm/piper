@@ -1,5 +1,11 @@
 # piper
 
+## 0.3.0
+
+### Minor Changes
+
+- Improve MusicBrainz track matching with multi-script metadata preservation, phonetic CJK/Hangul/Cyrillic catalog lookup, Work-alias native title fallback, release-scoped supergroup matching, stronger candidate ranking and low-confidence deferral, and a last-resort Deezer ISRC fallback. ([#110](https://github.com/teal-fm/piper/pull/110))
+
 ## 0.2.3
 
 ### Patch Changes
