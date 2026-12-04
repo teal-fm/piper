@@ -381,7 +381,7 @@ func (s *hydrateSession) searchDeezerISRCTier() {
 	if s.bestResult != nil || s.ctx.Err() != nil || s.track.ISRC != "" || s.displayTitle == "" || !s.hasPrimaryArtist {
 		return
 	}
-	isrc, err := s.mb.LookupDeezerISRC(s.ctx, s.displayTitle, s.joinedArtists, s.track.DurationMs)
+	isrc, err := s.mb.lookupDeezerISRC(s.ctx, s.displayTitle, s.joinedArtists, s.track.Album, s.track.DurationMs)
 	if err != nil {
 		s.mb.logger.Printf("Deezer ISRC lookup failed for %q - %q: %v", s.joinedArtists, s.displayTitle, err)
 		return

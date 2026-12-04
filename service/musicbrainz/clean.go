@@ -73,6 +73,7 @@ func NewMetadataCleaner() *MetadataCleaner {
 
 	recordingPatterns := append(slices.Clone(enclosedPatterns),
 		`(?<title>.+?)\s+?(?<feat>[\[\(]?(?:feat(?:uring)?|ft)\b\.?)\s*?(?<artists>.+)\s*`,
+		`(?<title>.+?)\s+?(?<feat>[\(\[]with\s+[^)\]]+[\)\]])$`,
 		`(?<title>.+?)(?:\s+?[\u2010\u2012\u2013\u2014~/-])(?![^(]*\))(?<dash>.*)`,
 		`(?<title>.+?)\s+[+＋]\s+(?<collab>.+)$`,
 	)

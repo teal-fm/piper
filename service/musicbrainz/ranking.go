@@ -11,7 +11,7 @@ import (
 )
 
 var (
-	unwantedVariantRegexp  = regexp.MustCompile(`(?i)\b(demo|live|instrumental|karaoke|music video|acoustic|remix|remixed|extended|rehearsal|rehearsals|radio edit|outtake|dj[\s\-‐–]?mix|drumless|sped[\s\-]?up|slowed|taylor'?s version|re-?recorded|rerecorded)\b`)
+	unwantedVariantRegexp  = regexp.MustCompile(`(?i)\b(demo|live|instrumental|karaoke|music video|acoustic|remix|remixed|extended|rehearsal|rehearsals|(?:radio|club)[\s\-‐–]?(?:edit|mix|version)|outtake|dj[\s\-‐–]?mix|5\.1(?:\s+surround)?\s+mix|drumless|sped[\s\-]?up|slowed|taylor'?s version|re-?recorded|rerecorded)\b`)
 	untitledSubtitleRegexp = regexp.MustCompile(`(?i)^untitled(?:\s*#?\d+)?\s*\(([^)]+)\)$`)
 	liveWordRegexp         = regexp.MustCompile(`(?i)\blive\b`)
 	videoWordRegexp        = regexp.MustCompile(`(?i)\bvideo\b`)
@@ -88,6 +88,8 @@ func normalizeTitleForMatch(s string) string {
 			b.WriteByte('\'')
 		case r == '“' || r == '”':
 			b.WriteByte('"')
+		case r == '…':
+			b.WriteString("...")
 		case r == '『':
 			b.WriteRune('「')
 		case r == '』':
@@ -237,6 +239,8 @@ func normalizeVariantToken(tok string) string {
 		return "rehearsal"
 	case "rerecorded", "re recorded":
 		return "rerecorded"
+	case "5.1 surround mix":
+		return "5.1 mix"
 	default:
 		return s
 	}
@@ -277,6 +281,7 @@ type recordingReleaseSummary struct {
 	releaseMatchBonus         int
 	hasOfficialAlbum          bool
 	hasOfficialRelease        bool
+	hasNonBootlegRelease      bool
 	hasOfficialNonCompNonLive bool
 	allBootlegOrLive          bool
 	matchesAlbum              bool
@@ -297,6 +302,9 @@ func summarizeRecordingReleases(releases []Release, matcher *albumMatcher, input
 		}
 
 		isBootlegOrPromo := rel.Status == "Bootleg" || rel.Status == "Promotion" || rel.Status == "Pseudo-Release"
+		if !isBootlegOrPromo {
+			summary.hasNonBootlegRelease = true
+		}
 		isCompilation := rel.ReleaseGroup != nil && (slices.Contains(rel.ReleaseGroup.SecondaryTypes, "Compilation") ||
 			slices.Contains(rel.ReleaseGroup.SecondaryTypes, "DJ-mix") ||
 			slices.Contains(rel.ReleaseGroup.SecondaryTypes, "Mixtape/Street"))
@@ -445,7 +453,14 @@ func selectBestRecording(recordings []Recording, track models.Track, cleaner *Me
 		if !ok {
 			continue
 		}
-		if bestIdx == -1 || score > bestScore {
+		better := bestIdx == -1 || score > bestScore
+		if !better && score == bestScore {
+			cur := &recordings[i]
+			prev := &recordings[bestIdx]
+			better = len(cur.ISRCs) > len(prev.ISRCs) ||
+				(len(cur.ISRCs) == len(prev.ISRCs) && len(cur.Releases) > len(prev.Releases))
+		}
+		if better {
 			bestIdx = i
 			bestScore = score
 		}
@@ -482,7 +497,7 @@ func isLowConfidenceRecording(r *Recording, track models.Track, cleaner *Metadat
 	matcher := newAlbumMatcher(track.Album, cleaner)
 	summary := summarizeRecordingReleases(r.Releases, matcher, inputHasLive)
 
-	if !summary.hasOfficialNonCompNonLive && !summary.matchesAlbum {
+	if !summary.hasNonBootlegRelease || (!summary.hasOfficialNonCompNonLive && !summary.matchesAlbum) {
 		return true
 	}
 	if len(r.ISRCs) == 0 && len(matcher.targets) > 0 && !summary.matchesAlbum && !hasPhoneticNonLatin(r.Title) {

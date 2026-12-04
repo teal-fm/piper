@@ -195,6 +195,18 @@ func TestCleanRecording(t *testing.T) {
 			wantDone: true,
 		},
 		{
+			name:     "strips bracketed with-artist feature",
+			input:    "Where Are Ü Now (with Justin Bieber)",
+			want:     "Where Are Ü Now",
+			wantDone: true,
+		},
+		{
+			name:     "preserves unbracketed with in song title",
+			input:    "Dance With Me",
+			want:     "Dance With Me",
+			wantDone: false,
+		},
+		{
 			name:     "strips stacked acoustic and remaster suffixes",
 			input:    "Song (Acoustic) [2024 Remaster]",
 			want:     "Song",

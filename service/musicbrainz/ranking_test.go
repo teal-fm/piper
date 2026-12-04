@@ -246,6 +246,25 @@ func TestLowConfidenceRecordingRules(t *testing.T) {
 			t.Fatal("expected track whose own name starts with Live not to be low-confidence")
 		}
 	})
+
+	t.Run("defers bootleg-only recording even when bootleg release title matches expected album", func(t *testing.T) {
+		bootleg := &Recording{
+			ID:    "rec-bootleg-ram",
+			Title: "Get Lucky",
+			Releases: []Release{{
+				ID:           "rel-boot-ram",
+				Title:        "Random Access Memories",
+				Status:       "Bootleg",
+				ReleaseGroup: &ReleaseGroup{ID: "rg-boot-ram", Title: "Random Access Memories", PrimaryType: "Album"},
+			}},
+		}
+		if !isLowConfidenceRecording(bootleg, models.Track{
+			Name:  "Get Lucky (feat. Pharrell Williams and Nile Rodgers)",
+			Album: "Random Access Memories",
+		}, c) {
+			t.Fatal("expected bootleg-only recording to be deferred even when bootleg release title matches album")
+		}
+	})
 }
 
 func TestGetBestReleaseStep1PrefersOfficialOverUntagged(t *testing.T) {
@@ -538,6 +557,7 @@ func TestNormalizeTitleForMatch(t *testing.T) {
 		{name: "fullwidth bang", a: "再見！我的愛人", b: "再見!我的愛人"},
 		{name: "curly quotes", a: "Expo ’86 “Live”", b: `Expo '86 "Live"`},
 		{name: "cjk corner brackets", a: "『ペルソナ5』オリジナル", b: "「ペルソナ5」オリジナル"},
+		{name: "horizontal ellipsis", a: "…Baby One More Time", b: "...Baby One More Time"},
 	}
 
 	for _, tt := range tests {
@@ -668,4 +688,126 @@ func TestMatchesExpectedAlbumPunctuationAndCrossScript(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSelectBestRecordingSurroundMixAndTieBreaking(t *testing.T) {
+	c := NewMetadataCleaner()
+
+	t.Run("prefers canonical stereo studio recording over 0-ISRC 5.1 mix with higher lucene score", func(t *testing.T) {
+		studioRel := Release{
+			ID:           "rel-opera",
+			Title:        "A Night at the Opera",
+			Status:       "Official",
+			ReleaseGroup: &ReleaseGroup{PrimaryType: "Album"},
+		}
+		manyOpera := make([]Release, 25)
+		for i := range manyOpera {
+			manyOpera[i] = studioRel
+		}
+
+		recs := []Recording{
+			{
+				ID:             "surround-51",
+				Title:          "Bohemian Rhapsody",
+				Disambiguation: "2001 5.1 mix",
+				Score:          100,
+				Releases:       []Release{studioRel},
+			},
+			{
+				ID:       "canonical-stereo",
+				Title:    "Bohemian Rhapsody",
+				Score:    70,
+				ISRCs:    []string{"GBCEE7500001"},
+				Releases: manyOpera,
+			},
+		}
+
+		got := selectBestRecording(recs, models.Track{
+			Name:  "Bohemian Rhapsody - Remastered 2011",
+			Album: "A Night at the Opera (2011 Remaster)",
+		}, c)
+		if got == nil || got.ID != "canonical-stereo" {
+			t.Fatalf("got %+v, want canonical-stereo", got)
+		}
+
+		gotRequested := selectBestRecording(recs, models.Track{
+			Name:  "Bohemian Rhapsody (5.1 Mix)",
+			Album: "A Night at the Opera",
+		}, c)
+		if gotRequested == nil || gotRequested.ID != "surround-51" {
+			t.Fatalf("got %+v for explicit 5.1 request, want surround-51", gotRequested)
+		}
+	})
+
+	t.Run("breaks equal score ties deterministically by ISRC count then release count", func(t *testing.T) {
+		white1 := Release{
+			ID:           "rel-white1",
+			Title:        "White1",
+			Status:       "Official",
+			ReleaseGroup: &ReleaseGroup{PrimaryType: "Album"},
+		}
+		fewerRels := Recording{
+			ID:       "fewer-rels",
+			Title:    "My Wall",
+			Score:    100,
+			ISRCs:    []string{"USZPA0901642"},
+			Releases: []Release{white1, white1},
+		}
+		moreRels := Recording{
+			ID:       "more-rels",
+			Title:    "My Wall",
+			Score:    100,
+			ISRCs:    []string{"USZPA0300006"},
+			Releases: []Release{white1, white1, white1, white1},
+		}
+
+		for _, order := range [][]Recording{
+			{fewerRels, moreRels},
+			{moreRels, fewerRels},
+		} {
+			got := selectBestRecording(order, models.Track{
+				Name:  "My Wall",
+				Album: "White1",
+			}, c)
+			if got == nil || got.ID != "more-rels" {
+				t.Fatalf("got %+v, want more-rels regardless of order", got)
+			}
+		}
+	})
+
+	t.Run("prefers studio recording over radio mix with more releases", func(t *testing.T) {
+		babyRel := Release{
+			ID:           "rel-baby",
+			Title:        "…Baby One More Time",
+			Status:       "Official",
+			ReleaseGroup: &ReleaseGroup{PrimaryType: "Album"},
+		}
+		tenRels := make([]Release, 10)
+		for i := range tenRels {
+			tenRels[i] = babyRel
+		}
+		recs := []Recording{
+			{
+				ID:       "radio-mix",
+				Title:    "…Baby One More Time (Boy Wunder radio mix)",
+				Score:    90,
+				ISRCs:    []string{"USJI19810403"},
+				Releases: tenRels,
+			},
+			{
+				ID:       "main-rec",
+				Title:    "…Baby One More Time",
+				Score:    100,
+				ISRCs:    []string{"USSM12209082"},
+				Releases: []Release{babyRel, babyRel},
+			},
+		}
+		got := selectBestRecording(recs, models.Track{
+			Name:  "...Baby One More Time",
+			Album: "...Baby One More Time",
+		}, c)
+		if got == nil || got.ID != "main-rec" {
+			t.Fatalf("got %+v, want main-rec", got)
+		}
+	})
 }

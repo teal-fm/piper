@@ -196,7 +196,7 @@ func TestLookupDeezerISRCVerificationAndErrors(t *testing.T) {
 			Artist: struct {
 				Name string `json:"name"`
 			}{Name: "Psy"},
-		}, "Gangnam Style", "PSY", "PSY", 0) {
+		}, "Gangnam Style", "PSY", "PSY", 0, nil, false) {
 			t.Fatal("expected 'Gangnam Style (Sped Up)' not to match 'Gangnam Style'")
 		}
 
@@ -207,7 +207,7 @@ func TestLookupDeezerISRCVerificationAndErrors(t *testing.T) {
 			Artist: struct {
 				Name string `json:"name"`
 			}{Name: "BTS"},
-		}, "봄날 (Spring Day)", "BTS", "BTS", 0) {
+		}, "봄날 (Spring Day)", "BTS", "BTS", 0, nil, false) {
 			t.Fatal("expected '봄날' to match '봄날 (Spring Day)'")
 		}
 	})
@@ -222,10 +222,10 @@ func TestLookupDeezerISRCVerificationAndErrors(t *testing.T) {
 				Name string `json:"name"`
 			}{Name: "ryo (supercell)"},
 		}
-		if s.matchesDeezerCandidate(cand, "World Is Mine", "ryo (supercell)", "ryo (supercell)", 0) {
+		if s.matchesDeezerCandidate(cand, "World Is Mine", "ryo (supercell)", "ryo (supercell)", 0, nil, false) {
 			t.Fatal("expected remix candidate not to match studio track request")
 		}
-		if !s.matchesDeezerCandidate(cand, "World Is Mine (Remix)", "ryo (supercell)", "ryo (supercell)", 0) {
+		if !s.matchesDeezerCandidate(cand, "World Is Mine (Remix)", "ryo (supercell)", "ryo (supercell)", 0, nil, false) {
 			t.Fatal("expected remix candidate to match explicit remix request")
 		}
 	})
@@ -323,7 +323,7 @@ func TestDeezerMultiArtistQuotaDurationAndVariants(t *testing.T) {
 				Name string `json:"name"`
 			}{Name: "Dire Straits"},
 		}
-		if s.matchesDeezerCandidate(studio, "Sultans of Swing (Live)", "Dire Straits", "Dire Straits", 0) {
+		if s.matchesDeezerCandidate(studio, "Sultans of Swing (Live)", "Dire Straits", "Dire Straits", 0, nil, false) {
 			t.Fatal("expected plain studio recording not to match explicit Live request")
 		}
 
@@ -335,8 +335,65 @@ func TestDeezerMultiArtistQuotaDurationAndVariants(t *testing.T) {
 				Name string `json:"name"`
 			}{Name: "BTS"},
 		}
-		if !s.matchesDeezerCandidate(native, "Spring Day (봄날)", "BTS", "BTS", 0) {
+		if !s.matchesDeezerCandidate(native, "Spring Day (봄날)", "BTS", "BTS", 0, nil, false) {
 			t.Fatal("expected native Deezer title 봄날 to match reversed dual title Spring Day (봄날)")
+		}
+	})
+
+	t.Run("artist-filtered album match accepts collaborative alias while un-scoped/generic still reject", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/search" {
+				if strings.Contains(r.URL.Query().Get("q"), `artist:"Skrillex"`) {
+					return jsonResponse(http.StatusOK, `{
+						"data":[{
+							"id":95963378,
+							"title":"Where Are Ü Now (with Justin Bieber)",
+							"duration":250,
+							"artist":{"name":"Jack Ü"},
+							"album":{"title":"Skrillex and Diplo present Jack Ü"}
+						}]
+					}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{
+					"data":[{
+						"id":99999,
+						"title":"Where Are Ü Now",
+						"duration":250,
+						"artist":{"name":"Cover Band"},
+						"album":{"title":"Exact Cover Album"}
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"id":95963378,"isrc":"USAT21500555"}`), nil
+		})
+
+		// Without album context, artist mismatch is still rejected.
+		if isrc, err := s.lookupDeezerISRC(context.Background(), "Where Are Ü Now", "Skrillex, Diplo", "", 0); err != nil || isrc != "" {
+			t.Fatalf("without album got (%q, %v), want ('', nil)", isrc, err)
+		}
+		// Generic album name must not bypass artist verification.
+		if isrc, err := s.lookupDeezerISRC(context.Background(), "Where Are Ü Now", "Skrillex, Diplo", "Greatest Hits", 0); err != nil || isrc != "" {
+			t.Fatalf("generic album got (%q, %v), want ('', nil)", isrc, err)
+		}
+		// Non-generic album match on artist-filtered query succeeds despite empty prior cache miss.
+		if isrc, err := s.lookupDeezerISRC(context.Background(), "Where Are Ü Now", "Skrillex, Diplo", "Skrillex and Diplo Present Jack Ü", 0); err != nil || isrc != "USAT21500555" {
+			t.Fatalf("expected USAT21500555 with matching non-generic album, got (%q, %v)", isrc, err)
+		}
+		// Unfiltered fallback query (artistFiltered=false) must NOT accept mismatched artist even on exact album match.
+		cover := deezerSearchTrack{
+			ID:       99999,
+			Title:    "Where Are Ü Now",
+			Duration: 250,
+			Artist: struct {
+				Name string `json:"name"`
+			}{Name: "Cover Band"},
+			Album: struct {
+				Title string `json:"title"`
+			}{Title: "Exact Cover Album"},
+		}
+		matcher := newAlbumMatcher("Exact Cover Album", &s.cleaner)
+		if s.matchesDeezerCandidate(cover, "Where Are Ü Now", "Skrillex, Diplo", "Skrillex", 0, matcher, false) {
+			t.Fatal("expected artistFiltered=false not to bypass artist check via album match")
 		}
 	})
 }

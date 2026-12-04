@@ -1012,6 +1012,72 @@ func TestHydrateHardeningRegressions(t *testing.T) {
 			t.Fatalf("HydrateTrackContext took %v, expected immediate exit on limiter deadline", elapsed)
 		}
 	})
+
+	t.Run("Tier 5 Deezer resolves collaborative alias via expected album over compilation fallback", func(t *testing.T) {
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Host == "api.deezer.com" {
+				if r.URL.Path == "/search" {
+					if !strings.Contains(r.URL.Query().Get("q"), `artist:"Skrillex"`) {
+						return jsonResponse(http.StatusOK, `{"data":[]}`), nil
+					}
+					return jsonResponse(http.StatusOK, `{
+						"data":[{
+							"id":95963378,
+							"title":"Where Are Ü Now (with Justin Bieber)",
+							"duration":250,
+							"artist":{"name":"Jack Ü"},
+							"album":{"title":"Skrillex and Diplo present Jack Ü"}
+						}]
+					}`), nil
+				}
+				return jsonResponse(http.StatusOK, `{"id":95963378,"isrc":"USAT21500555"}`), nil
+			}
+			if r.URL.Path == "/ws/2/artist" {
+				return jsonResponse(http.StatusOK, `{"artists":[{"id":"arid-skrillex","name":"Skrillex","score":100}]}`), nil
+			}
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, `isrc:"USAT21500555"`) {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"rec-jacku-studio",
+						"title":"Where Are Ü Now",
+						"score":100,
+						"length":250280,
+						"isrcs":["USAT21500555"],
+						"artist-credit":[{"name":"Jack Ü","artist":{"id":"arid-jacku","name":"Jack Ü"}}],
+						"releases":[{"id":"rel-jacku","title":"Skrillex and Diplo Present Jack Ü","status":"Official","release-group":{"id":"rg-jacku","title":"Skrillex and Diplo Present Jack Ü","primary-type":"Album"}}]
+					}]
+				}`), nil
+			}
+			if strings.Contains(q, `artist:"Skrillex"`) && !strings.Contains(q, "release:") {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"rec-floorfillers",
+						"title":"Where Are Ü Now",
+						"score":100,
+						"artist-credit":[{"name":"Skrillex","artist":{"id":"arid-skrillex","name":"Skrillex"}}],
+						"releases":[{"id":"rel-comp","title":"Floorfillers Annual 2016","status":"Official","release-group":{"primary-type":"Album","secondary-types":["Compilation","DJ-mix"]}}]
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[],"releases":[]}`), nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:   "Where Are Ü Now",
+			Album:  "Skrillex and Diplo Present Jack Ü",
+			Artist: []models.Artist{{Name: "Skrillex, Diplo"}},
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != "rec-jacku-studio" {
+			t.Fatalf("got RecordingMBID=%v, want rec-jacku-studio", got.RecordingMBID)
+		}
+		if got.ISRC != "USAT21500555" {
+			t.Fatalf("got ISRC=%q, want USAT21500555", got.ISRC)
+		}
+	})
 }
 
 func TestHydrateTrackNoReleaseFallback(t *testing.T) {
