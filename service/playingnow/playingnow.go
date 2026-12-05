@@ -339,7 +339,7 @@ func (p *Service) getStatusSwapRecord(ctx context.Context, atApiClient *client.A
 		if !ok {
 			return nil, fmt.Errorf("error getting the record: %w", err)
 		}
-		if xErr.StatusCode == 400 { // 400 means not found in this API, which would be the case if the record does not exist yet
+		if xErr.StatusCode == 400 || xErr.StatusCode == 404 { // 400/404 means not found in this API, which would be the case if the record does not exist yet
 			return nil, nil
 		}
 
