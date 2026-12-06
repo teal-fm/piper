@@ -411,6 +411,9 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 		}
 	} else {
 		// No now playing track - clear playing now status
+		l.mu.Lock()
+		delete(l.lastSeenNowPlaying, username)
+		l.mu.Unlock()
 		if l.playingNowService != nil {
 			if err := l.playingNowService.ClearPlayingNow(ctx, user.ID); err != nil {
 				l.logger.Printf("Error clearing playing now for user %s: %v", username, err)
@@ -418,10 +421,10 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 		}
 	}
 
-	// find last non-now-playing track
+	// find last non-now-playing track with a timestamp
 	var lastNonNowPlaying *Track
 	for i := range tracks {
-		if tracks[i].Attr == nil || tracks[i].Attr.NowPlaying != "true" {
+		if (tracks[i].Attr == nil || tracks[i].Attr.NowPlaying != "true") && tracks[i].Date != nil {
 			lastNonNowPlaying = &tracks[i]
 			break
 		}
@@ -499,7 +502,7 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 			latestProcessedTime = trackTime
 		}
 
-		if lastKnownTimestamp != nil {
+		if lastKnownTimestamp == nil {
 			break
 		}
 	}
