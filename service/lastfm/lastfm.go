@@ -2,6 +2,7 @@ package lastfm
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -25,6 +26,8 @@ const (
 	lastfmAPIBaseURL = "https://ws.audioscrobbler.com/2.0/"
 	downloadLimit    = 200
 	noTimestampLimit = 5
+	// catchUpBudget bounds how long one poll spends saving a backlog for an account.
+	catchUpBudget = 20 * time.Second
 	// "large" is 174px, which stays sharp on a retina screen in the nav.
 	avatarSize = "large"
 )
@@ -42,6 +45,7 @@ type Service struct {
 		ClearPlayingNow(ctx context.Context, userID int64) error
 	}
 	lastSeenNowPlaying map[string]Track
+	catchUpBudget      time.Duration
 	mu                 sync.Mutex
 	logger             *log.Logger
 }
@@ -114,6 +118,7 @@ func NewLastFMService(db *db.DB, apiKey string, musicBrainzService *musicbrainz.
 		musicBrainzService: musicBrainzService,
 		playingNowService:  playingNowService,
 		lastSeenNowPlaying: make(map[string]Track),
+		catchUpBudget:      catchUpBudget,
 		mu:                 sync.Mutex{},
 		logger:             logger,
 	}
@@ -381,11 +386,6 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 		l.logger.Printf("last known scrobble for %s was at %s", username, lastKnownTimestamp.Format(time.RFC3339))
 	}
 
-	var (
-		processedCount      int
-		latestProcessedTime time.Time
-	)
-
 	// handle now playing track separately
 	if len(tracks) > 0 && tracks[0].Attr != nil && tracks[0].Attr.NowPlaying == "true" {
 		nowPlayingTrack := tracks[0]
@@ -421,44 +421,57 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 		}
 	}
 
-	// find last non-now-playing track with a timestamp
-	var lastNonNowPlaying *Track
-	for i := range tracks {
-		if (tracks[i].Attr == nil || tracks[i].Attr.NowPlaying != "true") && tracks[i].Date != nil {
-			lastNonNowPlaying = &tracks[i]
-			break
-		}
-	}
-
-	if lastNonNowPlaying == nil {
-		l.logger.Printf("no non-now-playing tracks found for user %s.", username)
-		return nil
-	}
-
-	latestTrackTime := lastNonNowPlaying.Date
-
-	// print both
-	l.logger.Printf("latestTrackTime: %s\n", latestTrackTime)
-	l.logger.Printf("lastKnownTimestamp: %s\n", lastKnownTimestamp)
-
-	if lastKnownTimestamp != nil && lastKnownTimestamp.Equal(latestTrackTime.Time) {
-		l.logger.Printf("no new tracks to process for user %s.", username)
-		return nil
-	}
-
+	// Last.fm lists newest first. Collect dated scrobbles at or after the
+	// watermark, then save them oldest first so the watermark only advances
+	// past listens that were stored.
+	var pending []Track
 	for _, track := range tracks {
+		if track.Attr != nil && track.Attr.NowPlaying == "true" {
+			continue
+		}
 		if track.Date == nil {
 			l.logger.Printf("skipping track without timestamp for %s: %s - %s", username, track.Artist.Text, track.Name)
 			continue
 		}
+		if lastKnownTimestamp != nil && track.Date.Time.Before(*lastKnownTimestamp) {
+			break
+		}
+		pending = append(pending, track)
+		// The first sync only imports the latest scrobble.
+		if lastKnownTimestamp == nil {
+			break
+		}
+	}
 
+	if len(pending) == 0 {
+		l.logger.Printf("no non-now-playing tracks found for user %s.", username)
+		return nil
+	}
+
+	// Long catch-ups stop after the budget and resume from the new watermark
+	// on the next poll, so one account can't hold up the whole cycle.
+	budgetCtx, cancel := context.WithTimeout(ctx, l.catchUpBudget)
+	defer cancel()
+
+	var (
+		processedCount      int
+		latestProcessedTime time.Time
+	)
+	for i := len(pending) - 1; i >= 0; i-- {
+		track := pending[i]
 		trackTime := track.Date.Time
-		// before or at last known
-		if lastKnownTimestamp != nil && (trackTime.Before(*lastKnownTimestamp) || trackTime.Equal(*lastKnownTimestamp)) {
-			if processedCount == 0 {
-				l.logger.Printf("reached already known scrobbles for user %s (track time: %s, last known: %s).",
-					username, trackTime.Format(time.RFC3339), lastKnownTimestamp.Format(time.RFC3339))
-			}
+		identity := lastFMSourceIdentity(track)
+
+		exists, err := l.db.HasLastFMListen(user.ID, identity, track.Name, trackTime)
+		if err != nil {
+			return fmt.Errorf("failed to check existing scrobble for %s: %w", username, err)
+		}
+		if exists {
+			continue
+		}
+
+		if processedCount > 0 && budgetCtx.Err() != nil {
+			l.logger.Printf("catch-up budget reached for user %s; %d older scrobble(s) saved, resuming next poll", username, processedCount)
 			break
 		}
 
@@ -479,15 +492,24 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 
 		hydratedTrack := &baseTrack
 		if l.musicBrainzService != nil {
+			hydrateCtx := budgetCtx
+			if processedCount == 0 {
+				// Always make progress on the oldest scrobble.
+				hydrateCtx = ctx
+			}
 			var err error
-			hydratedTrack, err = musicbrainz.HydrateTrackContext(ctx, l.musicBrainzService, baseTrack)
+			hydratedTrack, err = musicbrainz.HydrateTrackContext(hydrateCtx, l.musicBrainzService, baseTrack)
 			if err != nil {
+				if processedCount > 0 && budgetCtx.Err() != nil {
+					l.logger.Printf("catch-up budget reached while hydrating for user %s; resuming next poll", username)
+					break
+				}
 				l.logger.Printf("error hydrating track for user %s: %s - %s: %v", username, track.Artist.Text, track.Name, err)
 				// we can use the track without MBIDs, it's still valid
 				hydratedTrack = &baseTrack
 			}
 		}
-		_, err = l.db.SaveTrack(user.ID, db.SourceLastfm, hydratedTrack)
+		_, err = l.db.SaveLastFMTrack(user.ID, identity, hydratedTrack)
 		if err != nil {
 			return err
 		}
@@ -497,22 +519,24 @@ func (l *Service) processTracks(ctx context.Context, username string, tracks []T
 			l.logger.Printf("error submitting track for user %s: %s - %s: %v", username, track.Artist.Text, track.Name, err)
 		}
 		processedCount++
-
-		if trackTime.After(latestProcessedTime) {
-			latestProcessedTime = trackTime
-		}
-
-		if lastKnownTimestamp == nil {
-			break
-		}
+		latestProcessedTime = trackTime
 	}
 
 	if processedCount > 0 {
 		l.logger.Printf("processed %d new track(s) for user %s. latest timestamp: %s",
 			processedCount, username, latestProcessedTime.Format(time.RFC3339))
+	} else {
+		l.logger.Printf("no new tracks to process for user %s.", username)
 	}
 
 	return nil
+}
+
+// lastFMSourceIdentity identifies a scrobble by its second and submitted
+// metadata, so distinct tracks sharing a timestamp are both kept.
+func lastFMSourceIdentity(track Track) string {
+	identity := fmt.Sprintf("%d\x00%s\x00%s\x00%s", track.Date.Time.Unix(), track.Artist.Text, track.Name, track.Album.Text)
+	return fmt.Sprintf("lastfm:v1:%x", sha256.Sum256([]byte(identity)))
 }
 
 // convertLastFMTrackToModelsTrack converts a Last.fm Track to models.Track format
