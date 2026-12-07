@@ -1,5 +1,15 @@
 # piper
 
+## 0.3.1
+
+### Patch Changes
+
+- Import every Last.fm scrobble since the last sync instead of only the newest, saving them oldest first so a failed save is retried on the next poll. Scrobbles that share a second are each kept once, and long catch-ups resume over several polls. Re-playing the same track after stopping now shows it as playing again. ([#113](https://github.com/teal-fm/piper/pull/113))
+
+- treat 404 as missing status record ([#112](https://github.com/teal-fm/piper/pull/112))
+
+  - reference pds returns 400 for missing record, alt pds impl. like tranquil returns 404. piper fails to create initial status record on 404
+
 ## 0.3.0
 
 ### Minor Changes
