@@ -2,6 +2,8 @@ package db
 
 import (
 	"database/sql"
+	"errors"
+	"time"
 
 	"github.com/teal-fm/piper/models"
 )
@@ -87,4 +89,25 @@ func (db *DB) GetUserByLastFM(lastfmUsername string) (*models.User, error) {
 	}
 
 	return user, nil
+}
+
+// HasLastFMListen checks the scrobble's source identity, falling back to name
+// and second for rows saved before Last.fm scrobbles carried an identity.
+func (db *DB) HasLastFMListen(userID int64, sourceIdentity, name string, timestamp time.Time) (bool, error) {
+	var exists bool
+	err := db.QueryRow(`
+		SELECT EXISTS(
+			SELECT 1 FROM tracks WHERE user_id = ? AND source = ? AND (
+				source_identity = ?
+				OR (source_identity IS NULL AND timestamp = ? AND (name = ? OR submitted_name = ?))
+			)
+		)`, userID, SourceLastfm, sourceIdentity, timestamp, name, name).Scan(&exists)
+	return exists, err
+}
+
+func (db *DB) SaveLastFMTrack(userID int64, sourceIdentity string, track *models.Track) (int64, error) {
+	if sourceIdentity == "" {
+		return 0, errors.New("Last.fm source identity is required")
+	}
+	return db.saveTrack(userID, SourceLastfm, track, &sourceIdentity)
 }
