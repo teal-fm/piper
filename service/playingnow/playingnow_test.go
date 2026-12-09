@@ -16,7 +16,14 @@ import (
 	"github.com/bluesky-social/indigo/atproto/syntax"
 	"github.com/teal-fm/piper/db"
 	"github.com/teal-fm/piper/models"
+	"github.com/teal-fm/piper/service/musicbrainz"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
 
 type testStatusClient struct {
 	client *client.APIClient
@@ -270,5 +277,130 @@ func TestTrackToPlayViewMinimal(t *testing.T) {
 
 	if playView.ReleaseName != nil {
 		t.Errorf("Expected release name to be nil for minimal track")
+	}
+}
+
+func TestPublishPlayingNowHydratesWhenRecordingMBIDAlreadySet(t *testing.T) {
+	did := syntax.DID("did:plc:status-mbid-test")
+	database, err := db.New(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer database.Close()
+	if err := database.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+	user, err := database.FindOrCreateUserByDID(did.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := database.SetLatestATProtoSessionId(did.String(), "fixture"); err != nil {
+		t.Fatal(err)
+	}
+
+	var putPayload struct {
+		Record struct {
+			Item struct {
+				TrackName     string `json:"trackName"`
+				ReleaseName   string `json:"releaseName"`
+				RecordingMbId string `json:"recordingMbId"`
+				ReleaseMbId   string `json:"releaseMbId"`
+				Isrc          string `json:"isrc"`
+				Duration      int64  `json:"duration"`
+				Artists       []struct {
+					ArtistName string `json:"artistName"`
+					ArtistMbId string `json:"artistMbId"`
+				} `json:"artists"`
+			} `json:"item"`
+		} `json:"record"`
+	}
+
+	pds := client.NewAPIClient("https://pds.example")
+	pds.AccountDID = &did
+	pds.Client = &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			switch r.URL.Path {
+			case "/xrpc/com.atproto.repo.getRecord":
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"RecordNotFound"}`)),
+				}, nil
+			case "/xrpc/com.atproto.repo.putRecord":
+				if err := json.NewDecoder(r.Body).Decode(&putPayload); err != nil {
+					t.Fatalf("decode putRecord body: %v", err)
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"uri":"at://did:plc:status-mbid-test/fm.teal.actor.status/self","cid":"cid-1"}`)),
+				}, nil
+			default:
+				return &http.Response{
+					StatusCode: http.StatusNotFound,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{}`)),
+				}, nil
+			}
+		}),
+	}
+
+	mb := musicbrainz.NewMusicBrainzService(database)
+	mb.SetHTTPTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Path == "/ws/2/recording" && strings.Contains(r.URL.Query().Get("query"), "rid:662ec667-2102-41a2-a9e0-3b46da7af447") {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body: io.NopCloser(strings.NewReader(`{
+					"recordings":[{
+						"id":"662ec667-2102-41a2-a9e0-3b46da7af447",
+						"title":"Raven Sky",
+						"score":100,
+						"length":252000,
+						"isrcs":["JPPO02603857"],
+						"artist-credit":[{"name":"Ado","artist":{"id":"e134b52f-2e9e-4734-9bc3-bea9648d1fa1","name":"Ado"}}],
+						"releases":[{
+							"id":"99cc17f3-3d4e-4cf7-9569-1a84ac1f9658",
+							"title":"Raven Sky",
+							"status":"Official",
+							"date":"2026-10-15",
+							"release-group":{"id":"8b8ed50b-ab91-4847-842b-6cc0a7b15659","title":"Raven Sky","primary-type":"Single"}
+						}]
+					}]
+				}`)),
+			}, nil
+		}
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(`{"recordings":[]}`)),
+		}, nil
+	}))
+
+	service := NewPlayingNowService(database, nil, mb)
+	service.atprotoService = testStatusClient{pds}
+
+	mbid := "662ec667-2102-41a2-a9e0-3b46da7af447"
+	if _, err := service.PublishPlayingNowWithCID(t.Context(), user.ID, &models.Track{
+		Name:          "Raven Sky",
+		Album:         "Raven Sky",
+		Artist:        []models.Artist{{Name: "Ado"}},
+		RecordingMBID: &mbid,
+	}); err != nil {
+		t.Fatalf("PublishPlayingNowWithCID failed: %v", err)
+	}
+
+	item := putPayload.Record.Item
+	if item.RecordingMbId != "mbid:662ec667-2102-41a2-a9e0-3b46da7af447" {
+		t.Fatalf("got RecordingMbId=%q", item.RecordingMbId)
+	}
+	if item.ReleaseMbId != "mbid:99cc17f3-3d4e-4cf7-9569-1a84ac1f9658" {
+		t.Fatalf("got ReleaseMbId=%q", item.ReleaseMbId)
+	}
+	if len(item.Artists) != 1 || item.Artists[0].ArtistMbId != "mbid:e134b52f-2e9e-4734-9bc3-bea9648d1fa1" {
+		t.Fatalf("got Artists=%+v", item.Artists)
+	}
+	if item.Isrc != "JPPO02603857" || item.Duration != 252 {
+		t.Fatalf("got Isrc=%q Duration=%d", item.Isrc, item.Duration)
 	}
 }

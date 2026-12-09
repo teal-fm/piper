@@ -82,13 +82,13 @@ func (p *Service) PublishPlayingNowWithCID(ctx context.Context, userID int64, tr
 		return "", fmt.Errorf("failed to get ATProto atProtoClient: %w", err)
 	}
 
-	if p.mb != nil && track.RecordingMBID == nil {
+	if p.mb != nil && musicbrainz.NeedsHydration(*track) {
 		hydrateCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
 		hydratedTrack, err := musicbrainz.HydrateTrackContext(hydrateCtx, p.mb, *track)
 		cancel()
 		if err != nil {
 			p.logger.Printf("User %d: Error hydrating track '%s' with MusicBrainz: %v", userID, track.Name, err)
-		} else {
+		} else if hydratedTrack != nil {
 			p.logger.Printf("User %d: Successfully hydrated track '%s'", userID, track.Name)
 			track = hydratedTrack
 		}
