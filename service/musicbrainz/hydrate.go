@@ -531,11 +531,12 @@ func HydrateTrackContext(parentCtx context.Context, mb *Service, track models.Tr
 
 	s := newHydrateSession(parentCtx, ctx, mb, track)
 
-	// Tier 0: Direct recording MBID lookup when a caller supplied one (for example,
-	// Last.fm-compatible submissions with mbid that still lack artist/release MBIDs).
+	// Tier 0: Direct MBID lookup when a caller supplied one (for example, Last.fm
+	// submissions whose mbid may be either a recording MBID or a track MBID and
+	// still lack artist/release MBIDs).
 	if track.RecordingMBID != nil {
 		if recID := cleanMBID(*track.RecordingMBID); recID != "" {
-			cand, err := mb.LookupRecordingByID(ctx, recID)
+			cand, err := mb.LookupRecordingByMBID(ctx, recID)
 			if err != nil {
 				s.handleError(err, "Recording MBID lookup failed for %s", recID)
 			} else if cand != nil {

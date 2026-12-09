@@ -342,6 +342,17 @@ func (s *Service) lookupRecordingDirect(ctx context.Context, recordingID string)
 // LookupRecordingByID fetches full search metadata (including releases) for an
 // exact recording MBID, cached in memory including negative misses.
 func (s *Service) LookupRecordingByID(ctx context.Context, recordingID string) (*Recording, error) {
+	return s.lookupRecordingByMBID(ctx, recordingID, false)
+}
+
+// LookupRecordingByMBID resolves a client-supplied MBID that may identify either
+// a recording (rid) or a release track (tid), falling back to a direct recording
+// lookup for merged UUIDs.
+func (s *Service) LookupRecordingByMBID(ctx context.Context, mbid string) (*Recording, error) {
+	return s.lookupRecordingByMBID(ctx, mbid, true)
+}
+
+func (s *Service) lookupRecordingByMBID(ctx context.Context, recordingID string, includeTrackID bool) (*Recording, error) {
 	recordingID = cleanMBID(recordingID)
 	if recordingID == "" {
 		return nil, nil
@@ -350,7 +361,11 @@ func (s *Service) LookupRecordingByID(ctx context.Context, recordingID string) (
 	if uuid {
 		recordingID = strings.ToLower(recordingID)
 	}
-	cacheKey := "rid:" + recordingID
+	cachePrefix := "rid:"
+	if includeTrackID {
+		cachePrefix = "mbid:"
+	}
+	cacheKey := cachePrefix + recordingID
 	if rec, found := s.recordingCache.get(cacheKey); found {
 		if rec == nil {
 			return nil, nil
@@ -359,15 +374,26 @@ func (s *Service) LookupRecordingByID(ctx context.Context, recordingID string) (
 		return &copied, nil
 	}
 
-	endpoint := buildSearchEndpoint(formatLuceneTerm("rid", recordingID))
+	query := formatLuceneTerm("rid", recordingID)
+	if includeTrackID {
+		query += " OR " + formatLuceneTerm("tid", recordingID)
+	}
+	endpoint := buildSearchEndpoint(query)
 	var result SearchResponse
 	if err := s.fetchMBJSON(ctx, endpoint, &result); err != nil {
 		return nil, err
 	}
 	if len(result.Recordings) > 0 {
-		stored := result.Recordings[0]
+		picked := result.Recordings[0]
+		for i := range result.Recordings {
+			if strings.EqualFold(result.Recordings[i].ID, recordingID) {
+				picked = result.Recordings[i]
+				break
+			}
+		}
+		stored := picked
 		s.recordingCache.set(cacheKey, &stored)
-		ret := result.Recordings[0]
+		ret := picked
 		return &ret, nil
 	}
 	if uuid {
