@@ -30,8 +30,8 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 
 FROM alpine:3.21
 RUN apk add --no-cache ca-certificates tzdata \
-    && addgroup -S piper \
-    && adduser -S -G piper piper \
+    && addgroup -S -g 1000 piper \
+    && adduser -S -u 1000 -G piper piper \
     && mkdir -p /db \
     && chown piper:piper /db
 WORKDIR /db
