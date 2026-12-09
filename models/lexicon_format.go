@@ -25,8 +25,11 @@ func FormatMBIDURI(id *string) *string {
 		return nil
 	}
 
-	if strings.HasPrefix(trimmed, mbidURIPrefix) {
-		return &trimmed
+	if strings.HasPrefix(strings.ToLower(trimmed), mbidURIPrefix) {
+		trimmed = strings.TrimSpace(trimmed[len(mbidURIPrefix):])
+		if trimmed == "" {
+			return nil
+		}
 	}
 
 	formatted := mbidURIPrefix + trimmed
@@ -44,18 +47,17 @@ func FormatMusicServiceURI(service string) *string {
 		normalized = alias
 	}
 
-	if strings.Contains(normalized, "://") {
-		parsed, err := url.Parse(normalized)
-		if err == nil && parsed.Hostname() != "" {
-			normalized = parsed.Hostname()
-		}
+	raw := normalized
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
 	}
 
-	if strings.Contains(normalized, "/") {
-		normalized = strings.SplitN(normalized, "/", 2)[0]
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Hostname() == "" {
+		return nil
 	}
 
-	uri := "https://" + normalized
+	uri := "https://" + parsed.Hostname()
 	return &uri
 }
 
