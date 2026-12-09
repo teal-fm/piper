@@ -4,6 +4,8 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"io"
+	"net/http"
 	"net/url"
 	"slices"
 	"strings"
@@ -284,12 +286,69 @@ func (s *Service) BrowseArtistRecordings(ctx context.Context, artistID string) (
 	return result.Recordings, nil
 }
 
+func cleanMBID(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 5 && strings.EqualFold(s[:5], "mbid:") {
+		s = strings.TrimSpace(s[5:])
+	}
+	if len(s) >= 2 && s[0] == '{' && s[len(s)-1] == '}' {
+		s = strings.TrimSpace(s[1 : len(s)-1])
+	}
+	return s
+}
+
+func isUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < 36; i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+			if !isHex {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (s *Service) lookupRecordingDirect(ctx context.Context, recordingID string) (*Recording, error) {
+	endpoint := "https://musicbrainz.org/ws/2/recording/" + url.PathEscape(recordingID) + "?fmt=json&inc=artist-credits+releases+release-groups+isrcs"
+	resp, err := s.doRequestWithRetry(ctx, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode == http.StatusNotFound {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, nil
+	}
+	var recording Recording
+	if err := decodeBoundedJSON(resp, endpoint, "MusicBrainz", &recording); err != nil {
+		return nil, err
+	}
+	if recording.ID == "" {
+		return nil, nil
+	}
+	return &recording, nil
+}
+
 // LookupRecordingByID fetches full search metadata (including releases) for an
 // exact recording MBID, cached in memory including negative misses.
 func (s *Service) LookupRecordingByID(ctx context.Context, recordingID string) (*Recording, error) {
-	recordingID = strings.TrimSpace(recordingID)
+	recordingID = cleanMBID(recordingID)
 	if recordingID == "" {
 		return nil, nil
+	}
+	uuid := isUUID(recordingID)
+	if uuid {
+		recordingID = strings.ToLower(recordingID)
 	}
 	cacheKey := "rid:" + recordingID
 	if rec, found := s.recordingCache.get(cacheKey); found {
@@ -305,14 +364,26 @@ func (s *Service) LookupRecordingByID(ctx context.Context, recordingID string) (
 	if err := s.fetchMBJSON(ctx, endpoint, &result); err != nil {
 		return nil, err
 	}
-	if len(result.Recordings) == 0 {
-		s.recordingCache.set(cacheKey, nil)
-		return nil, nil
+	if len(result.Recordings) > 0 {
+		stored := result.Recordings[0]
+		s.recordingCache.set(cacheKey, &stored)
+		ret := result.Recordings[0]
+		return &ret, nil
 	}
-	stored := result.Recordings[0]
-	s.recordingCache.set(cacheKey, &stored)
-	ret := result.Recordings[0]
-	return &ret, nil
+	if uuid {
+		rec, err := s.lookupRecordingDirect(ctx, recordingID)
+		if err != nil {
+			return nil, err
+		}
+		if rec != nil {
+			stored := *rec
+			s.recordingCache.set(cacheKey, &stored)
+			ret := *rec
+			return &ret, nil
+		}
+	}
+	s.recordingCache.set(cacheKey, nil)
+	return nil, nil
 }
 
 type workSearchResponse struct {
