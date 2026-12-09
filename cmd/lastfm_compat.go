@@ -82,7 +82,7 @@ func (h *lastfmCompatHandler) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	method := r.FormValue("method")
+	method := strings.ToLower(strings.TrimSpace(r.FormValue("method")))
 	// Write methods must be POSTed, as on Last.fm, so session keys stay out of
 	// URLs, proxy logs, and access logs.
 	if strings.HasPrefix(method, "track.") && r.Method != http.MethodPost {
@@ -92,13 +92,13 @@ func (h *lastfmCompatHandler) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch method {
-	case "auth.getToken":
+	case "auth.gettoken":
 		h.getToken(w, r)
-	case "auth.getSession", "auth.getMobileSession":
+	case "auth.getsession", "auth.getmobilesession":
 		h.getSession(w, r)
 	case "track.scrobble":
 		h.scrobble(w, r)
-	case "track.updateNowPlaying":
+	case "track.updatenowplaying":
 		h.updateNowPlaying(w, r)
 	case "":
 		h.writeError(w, r, http.StatusBadRequest, lastfmErrInvalidParams, "Invalid parameters - Your request is missing a required parameter")
