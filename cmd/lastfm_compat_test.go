@@ -801,3 +801,59 @@ func TestLastfmCompatCaseInsensitiveMethod(t *testing.T) {
 		t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestLastfmCompatKeyFallbackAcrossParams(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	_, apiKey := createTestUser(t, database)
+	handler := lastfmCompatTestHandler(t, database)
+
+	t.Run("scrobble falls back from placeholder sk to valid api_key", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		handler(recorder, lastfmCompatRequest("track.scrobble", url.Values{
+			"sk":           {"placeholder-session"},
+			"api_key":      {apiKey},
+			"format":       {"json"},
+			"artist[0]":    {"Ado"},
+			"track[0]":     {"Usseewa"},
+			"timestamp[0]": {"1704067200"},
+		}))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
+		}
+	})
+
+	t.Run("getSession falls back from placeholder token to valid api_key", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		handler(recorder, lastfmCompatRequest("auth.getSession", url.Values{
+			"token":   {"client-token"},
+			"api_key": {apiKey},
+			"format":  {"json"},
+		}))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
+		}
+		var response lastfmJSONSessionResponse
+		decodeJSONResponse(t, recorder, &response)
+		if response.Session.Key != apiKey {
+			t.Fatalf("expected session key %q, got %q", apiKey, response.Session.Key)
+		}
+	})
+
+	t.Run("falls back from placeholder params to valid Authorization header", func(t *testing.T) {
+		req := lastfmCompatRequest("track.updateNowPlaying", url.Values{
+			"sk":      {"placeholder-session"},
+			"api_key": {"placeholder-api-key"},
+			"artist":  {"Ado"},
+			"track":   {"Usseewa"},
+			"format":  {"json"},
+		})
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		recorder := httptest.NewRecorder()
+		handler(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
+		}
+	})
+}
