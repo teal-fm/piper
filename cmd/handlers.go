@@ -919,7 +919,7 @@ func hydrateAndSubmitTracksWithCtx(hydrationCtx context.Context, database *db.DB
 	for _, saved := range listens {
 		track := saved.track
 
-		if mbService != nil && track.RecordingMBID == nil && hydrationCtx.Err() == nil {
+		if mbService != nil && musicbrainz.NeedsHydration(track) && hydrationCtx.Err() == nil {
 			hydratedTrack, err := hydrateTrackBounded(hydrationCtx, mbService, track)
 			if err != nil {
 				log.Printf("hydrateAndSubmitTracks: Could not hydrate track with MusicBrainz for user %d: %v (continuing with original data)", userID, err)

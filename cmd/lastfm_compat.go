@@ -82,7 +82,7 @@ func (h *lastfmCompatHandler) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	method := r.FormValue("method")
+	method := strings.ToLower(strings.TrimSpace(r.FormValue("method")))
 	// Write methods must be POSTed, as on Last.fm, so session keys stay out of
 	// URLs, proxy logs, and access logs.
 	if strings.HasPrefix(method, "track.") && r.Method != http.MethodPost {
@@ -92,13 +92,13 @@ func (h *lastfmCompatHandler) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	switch method {
-	case "auth.getToken":
+	case "auth.gettoken":
 		h.getToken(w, r)
-	case "auth.getSession", "auth.getMobileSession":
+	case "auth.getsession", "auth.getmobilesession":
 		h.getSession(w, r)
 	case "track.scrobble":
 		h.scrobble(w, r)
-	case "track.updateNowPlaying":
+	case "track.updatenowplaying":
 		h.updateNowPlaying(w, r)
 	case "":
 		h.writeError(w, r, http.StatusBadRequest, lastfmErrInvalidParams, "Invalid parameters - Your request is missing a required parameter")
@@ -111,30 +111,37 @@ func (h *lastfmCompatHandler) handle(w http.ResponseWriter, r *http.Request) {
 // falling back to an Authorization header. Both Last.fm's api_key and sk are
 // accepted because a piper API key is the only credential the server issues.
 func (h *lastfmCompatHandler) lookupKey(r *http.Request, params ...string) (key *apikey.ApiKey, value, param string) {
+	var firstInvalidValue, firstInvalidParam string
 	for _, name := range params {
 		candidate := strings.TrimSpace(r.FormValue(name))
 		if candidate == "" {
 			continue
 		}
 		apiKey, valid := h.sessionManager.ApiKeyMgr.GetApiKey(candidate)
-		if !valid {
-			return nil, candidate, name
+		if valid {
+			return apiKey, candidate, name
 		}
-		return apiKey, candidate, name
+		if firstInvalidParam == "" {
+			firstInvalidValue = candidate
+			firstInvalidParam = name
+		}
 	}
 
 	if candidate, err := apikey.ExtractApiKey(r); err == nil {
 		candidate = strings.TrimSpace(candidate)
 		if candidate != "" {
 			apiKey, valid := h.sessionManager.ApiKeyMgr.GetApiKey(candidate)
-			if !valid {
-				return nil, candidate, "authorization"
+			if valid {
+				return apiKey, candidate, "authorization"
 			}
-			return apiKey, candidate, "authorization"
+			if firstInvalidParam == "" {
+				firstInvalidValue = candidate
+				firstInvalidParam = "authorization"
+			}
 		}
 	}
 
-	return nil, "", ""
+	return nil, firstInvalidValue, firstInvalidParam
 }
 
 // requireKey resolves and validates the request's piper API key.

@@ -1377,3 +1377,317 @@ func TestHydrateTrackPreservesExplicitVariant(t *testing.T) {
 		}
 	})
 }
+
+func TestHydrateTrackWithRecordingMBID(t *testing.T) {
+	t.Run("hydrates artist MBIDs, release MBID, ISRC, and duration from supplied RecordingMBID", func(t *testing.T) {
+		var seen []string
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			seen = append(seen, r.URL.Path+"?"+r.URL.RawQuery)
+			q := r.URL.Query().Get("query")
+			if r.URL.Path == "/ws/2/recording" && strings.Contains(q, "rid:662ec667-2102-41a2-a9e0-3b46da7af447") {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"662ec667-2102-41a2-a9e0-3b46da7af447",
+						"title":"Raven Sky",
+						"score":100,
+						"length":252000,
+						"isrcs":["JPPO02603857"],
+						"artist-credit":[{"name":"Ado","artist":{"id":"e134b52f-2e9e-4734-9bc3-bea9648d1fa1","name":"Ado"}}],
+						"releases":[{
+							"id":"99cc17f3-3d4e-4cf7-9569-1a84ac1f9658",
+							"title":"Raven Sky",
+							"status":"Official",
+							"date":"2026-10-15",
+							"release-group":{"id":"8b8ed50b-ab91-4847-842b-6cc0a7b15659","title":"Raven Sky","primary-type":"Single"}
+						}]
+					}]
+				}`), nil
+			}
+			t.Fatalf("unexpected request: %s", r.URL.String())
+			return nil, nil
+		})
+
+		mbid := "662ec667-2102-41a2-a9e0-3b46da7af447"
+		got, err := HydrateTrack(s, models.Track{
+			Name:          "Raven Sky",
+			Album:         "Raven Sky",
+			Artist:        []models.Artist{{Name: "Ado"}},
+			RecordingMBID: &mbid,
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if len(seen) != 1 {
+			t.Fatalf("expected 1 lookup request, got %d: %v", len(seen), seen)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != mbid {
+			t.Fatalf("got RecordingMBID=%v, want %s", got.RecordingMBID, mbid)
+		}
+		if len(got.Artist) != 1 || got.Artist[0].MBID == nil || *got.Artist[0].MBID != "e134b52f-2e9e-4734-9bc3-bea9648d1fa1" {
+			t.Fatalf("got Artist=%+v, want Ado MBID", got.Artist)
+		}
+		if got.ReleaseMBID == nil || *got.ReleaseMBID != "99cc17f3-3d4e-4cf7-9569-1a84ac1f9658" {
+			t.Fatalf("got ReleaseMBID=%v, want 99cc17f3-3d4e-4cf7-9569-1a84ac1f9658", got.ReleaseMBID)
+		}
+		if got.ISRC != "JPPO02603857" {
+			t.Fatalf("got ISRC=%q, want JPPO02603857", got.ISRC)
+		}
+		if got.DurationMs != 252000 {
+			t.Fatalf("got DurationMs=%d, want 252000", got.DurationMs)
+		}
+	})
+
+	t.Run("resolves merged UUID via direct lookup when rid search misses", func(t *testing.T) {
+		oldUUID := "11111111-1111-4111-8111-111111111111"
+		newUUID := "22222222-2222-4222-8222-222222222222"
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/ws/2/recording" {
+				return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+			}
+			if r.URL.Path == "/ws/2/recording/"+oldUUID {
+				return jsonResponse(http.StatusOK, `{
+					"id":"`+newUUID+`",
+					"title":"幽霊船戦",
+					"length":263711,
+					"isrcs":["JPV752408878"],
+					"artist-credit":[{"name":"宝鐘マリン","artist":{"id":"b1409908-c5ef-4833-b202-e7109fc4eec4","name":"宝鐘マリン"}}],
+					"releases":[{
+						"id":"3fb6fefb-546c-411c-a60d-270a833c8552",
+						"title":"幽霊船戦",
+						"status":"Official",
+						"date":"2024-07-31",
+						"release-group":{"id":"rg-marine","title":"幽霊船戦","primary-type":"Single"}
+					}]
+				}`), nil
+			}
+			t.Fatalf("unexpected request: %s", r.URL.String())
+			return nil, nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:          "幽霊船戦",
+			Album:         "幽霊船戦",
+			Artist:        []models.Artist{{Name: "宝鐘マリン"}},
+			RecordingMBID: &oldUUID,
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != newUUID {
+			t.Fatalf("got RecordingMBID=%v, want %s", got.RecordingMBID, newUUID)
+		}
+		if got.ReleaseMBID == nil || *got.ReleaseMBID != "3fb6fefb-546c-411c-a60d-270a833c8552" {
+			t.Fatalf("got ReleaseMBID=%v", got.ReleaseMBID)
+		}
+		if len(got.Artist) != 1 || got.Artist[0].MBID == nil || *got.Artist[0].MBID != "b1409908-c5ef-4833-b202-e7109fc4eec4" {
+			t.Fatalf("got Artist=%+v", got.Artist)
+		}
+		if got.ISRC != "JPV752408878" || got.DurationMs != 263711 {
+			t.Fatalf("got ISRC=%q DurationMs=%d", got.ISRC, got.DurationMs)
+		}
+	})
+
+	t.Run("resolves track MBID (tid) to canonical recording MBID", func(t *testing.T) {
+		trackMBID := "13aad640-66c8-41d8-86bc-5e5719fccff3"
+		canonicalID := "662ec667-2102-41a2-a9e0-3b46da7af447"
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			q := r.URL.Query().Get("query")
+			if r.URL.Path == "/ws/2/recording" && strings.Contains(q, "tid:"+trackMBID) {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"`+canonicalID+`",
+						"title":"Raven Sky",
+						"score":100,
+						"length":252000,
+						"isrcs":["JPPO02603857"],
+						"artist-credit":[{"name":"Ado","artist":{"id":"e134b52f-2e9e-4734-9bc3-bea9648d1fa1","name":"Ado"}}],
+						"releases":[{
+							"id":"99cc17f3-3d4e-4cf7-9569-1a84ac1f9658",
+							"title":"Raven Sky",
+							"status":"Official",
+							"date":"2026-10-15",
+							"release-group":{"id":"8b8ed50b-ab91-4847-842b-6cc0a7b15659","title":"Raven Sky","primary-type":"Single"}
+						}]
+					}]
+				}`), nil
+			}
+			t.Fatalf("unexpected request: %s", r.URL.String())
+			return nil, nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:          "Raven Sky",
+			Album:         "Raven Sky",
+			Artist:        []models.Artist{{Name: "Ado"}},
+			RecordingMBID: &trackMBID,
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != canonicalID {
+			t.Fatalf("got RecordingMBID=%v, want %s", got.RecordingMBID, canonicalID)
+		}
+		if got.ReleaseMBID == nil || *got.ReleaseMBID != "99cc17f3-3d4e-4cf7-9569-1a84ac1f9658" {
+			t.Fatalf("got ReleaseMBID=%v", got.ReleaseMBID)
+		}
+		if len(got.Artist) != 1 || got.Artist[0].MBID == nil || *got.Artist[0].MBID != "e134b52f-2e9e-4734-9bc3-bea9648d1fa1" {
+			t.Fatalf("got Artist=%+v", got.Artist)
+		}
+		if got.ISRC != "JPPO02603857" || got.DurationMs != 252000 {
+			t.Fatalf("got ISRC=%q DurationMs=%d", got.ISRC, got.DurationMs)
+		}
+	})
+
+	t.Run("falls back to metadata search when supplied MBID is not found", func(t *testing.T) {
+		unknownMBID := "99999999-9999-4999-8999-999999999999"
+		canonicalID := "662ec667-2102-41a2-a9e0-3b46da7af447"
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if r.URL.Path == "/ws/2/recording/"+unknownMBID {
+				return jsonResponse(http.StatusNotFound, `{"error":"Not Found"}`), nil
+			}
+			q := r.URL.Query().Get("query")
+			if strings.Contains(q, "rid:"+unknownMBID) {
+				return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+			}
+			if strings.Contains(q, `recording:"Raven Sky"`) && strings.Contains(q, `artist:"Ado"`) {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"`+canonicalID+`",
+						"title":"Raven Sky",
+						"score":100,
+						"length":252000,
+						"isrcs":["JPPO02603857"],
+						"artist-credit":[{"name":"Ado","artist":{"id":"e134b52f-2e9e-4734-9bc3-bea9648d1fa1","name":"Ado"}}],
+						"releases":[{
+							"id":"99cc17f3-3d4e-4cf7-9569-1a84ac1f9658",
+							"title":"Raven Sky",
+							"status":"Official",
+							"date":"2026-10-15",
+							"release-group":{"id":"8b8ed50b-ab91-4847-842b-6cc0a7b15659","title":"Raven Sky","primary-type":"Single"}
+						}]
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:          "Raven Sky",
+			Album:         "Raven Sky",
+			Artist:        []models.Artist{{Name: "Ado"}},
+			RecordingMBID: &unknownMBID,
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.RecordingMBID == nil || *got.RecordingMBID != canonicalID {
+			t.Fatalf("got RecordingMBID=%v, want %s", got.RecordingMBID, canonicalID)
+		}
+		if got.ReleaseMBID == nil || *got.ReleaseMBID != "99cc17f3-3d4e-4cf7-9569-1a84ac1f9658" {
+			t.Fatalf("got ReleaseMBID=%v", got.ReleaseMBID)
+		}
+	})
+
+	t.Run("preserves explicit ReleaseMBID when filling missing fields", func(t *testing.T) {
+		recID := "rec-explicit-rel"
+		explicitRel := "rel-explicit"
+		s := newTestMBAndDeezerService(func(r *http.Request) (*http.Response, error) {
+			if strings.Contains(r.URL.Query().Get("query"), "rid:"+recID) {
+				return jsonResponse(http.StatusOK, `{
+					"recordings":[{
+						"id":"`+recID+`",
+						"title":"Song",
+						"score":100,
+						"length":200000,
+						"isrcs":["USXX10000001"],
+						"artist-credit":[{"name":"Artist","artist":{"id":"art-1","name":"Artist"}}],
+						"releases":[{"id":"rel-other","title":"Other Album","status":"Official"}]
+					}]
+				}`), nil
+			}
+			return jsonResponse(http.StatusOK, `{"recordings":[]}`), nil
+		})
+
+		got, err := HydrateTrack(s, models.Track{
+			Name:          "Song",
+			Album:         "Explicit Album",
+			Artist:        []models.Artist{{Name: "Artist"}},
+			RecordingMBID: &recID,
+			ReleaseMBID:   &explicitRel,
+		})
+		if err != nil {
+			t.Fatalf("HydrateTrack failed: %v", err)
+		}
+		if got.ReleaseMBID == nil || *got.ReleaseMBID != explicitRel || got.Album != "Explicit Album" {
+			t.Fatalf("explicit release overwritten: ReleaseMBID=%v Album=%q", got.ReleaseMBID, got.Album)
+		}
+		if len(got.Artist) != 1 || got.Artist[0].MBID == nil || *got.Artist[0].MBID != "art-1" {
+			t.Fatalf("got Artist=%+v", got.Artist)
+		}
+	})
+}
+
+func TestNeedsHydration(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+
+	cases := []struct {
+		name  string
+		track models.Track
+		want  bool
+	}{
+		{
+			name:  "empty track",
+			track: models.Track{Name: "Song", Artist: []models.Artist{{Name: "Artist"}}},
+			want:  true,
+		},
+		{
+			name: "lastfm-compat track with mbid only",
+			track: models.Track{
+				Name:          "Raven Sky",
+				Artist:        []models.Artist{{Name: "Ado"}},
+				RecordingMBID: strPtr("662ec667-2102-41a2-a9e0-3b46da7af447"),
+			},
+			want: true,
+		},
+		{
+			name: "missing artist mbid",
+			track: models.Track{
+				Name:          "Song",
+				Artist:        []models.Artist{{Name: "Artist"}},
+				RecordingMBID: strPtr("rec-1"),
+				ReleaseMBID:   strPtr("rel-1"),
+				DurationMs:    180000,
+			},
+			want: true,
+		},
+		{
+			name: "missing duration",
+			track: models.Track{
+				Name:          "Song",
+				Artist:        []models.Artist{{Name: "Artist", MBID: strPtr("art-1")}},
+				RecordingMBID: strPtr("rec-1"),
+				ReleaseMBID:   strPtr("rel-1"),
+			},
+			want: true,
+		},
+		{
+			name: "fully hydrated track",
+			track: models.Track{
+				Name:          "Song",
+				Artist:        []models.Artist{{Name: "Artist", MBID: strPtr("art-1")}},
+				RecordingMBID: strPtr("rec-1"),
+				ReleaseMBID:   strPtr("rel-1"),
+				DurationMs:    180000,
+			},
+			want: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := NeedsHydration(tc.track); got != tc.want {
+				t.Fatalf("NeedsHydration() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

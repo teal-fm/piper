@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/teal-fm/piper/db"
 	"github.com/teal-fm/piper/models"
+	"github.com/teal-fm/piper/service/musicbrainz"
 	"github.com/teal-fm/piper/service/playingnow"
 	"github.com/teal-fm/piper/session"
 )
@@ -674,4 +676,184 @@ func TestLastfmCompatUpdateNowPlayingWithService(t *testing.T) {
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
 	}
+}
+
+func TestLastfmCompatScrobbleWithClientMBIDHydratesMissingFields(t *testing.T) {
+	const (
+		recordingMBID = "662ec667-2102-41a2-a9e0-3b46da7af447"
+		trackMBID     = "13aad640-66c8-41d8-86bc-5e5719fccff3"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		inputMBID string
+		wantQuery string
+	}{
+		{name: "recording MBID", inputMBID: recordingMBID, wantQuery: "rid:" + recordingMBID},
+		{name: "track MBID", inputMBID: trackMBID, wantQuery: "tid:" + trackMBID},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			database := setupTestDB(t)
+			defer database.Close()
+
+			userID, apiKey := createTestUser(t, database)
+			sessionManager := session.NewSessionManager(database)
+
+			mbService := musicbrainz.NewMusicBrainzService(database)
+			mbService.SetHTTPTransport(roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == "/ws/2/recording" && strings.Contains(r.URL.Query().Get("query"), tc.wantQuery) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body: io.NopCloser(strings.NewReader(`{
+							"recordings":[{
+								"id":"` + recordingMBID + `",
+								"title":"Raven Sky",
+								"score":100,
+								"length":252000,
+								"isrcs":["JPPO02603857"],
+								"artist-credit":[{"name":"Ado","artist":{"id":"e134b52f-2e9e-4734-9bc3-bea9648d1fa1","name":"Ado"}}],
+								"releases":[{
+									"id":"99cc17f3-3d4e-4cf7-9569-1a84ac1f9658",
+									"title":"Raven Sky",
+									"status":"Official",
+									"date":"2026-10-15",
+									"release-group":{"id":"8b8ed50b-ab91-4847-842b-6cc0a7b15659","title":"Raven Sky","primary-type":"Single"}
+								}]
+							}]
+						}`)),
+					}, nil
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     make(http.Header),
+					Body:       io.NopCloser(strings.NewReader(`{"recordings":[]}`)),
+				}, nil
+			}))
+
+			handler := apiLastfmCompatHandler(database, sessionManager, nil, mbService, nil)
+			recorder := httptest.NewRecorder()
+			handler(recorder, lastfmCompatRequest("track.scrobble", url.Values{
+				"sk":           {apiKey},
+				"format":       {"json"},
+				"artist[0]":    {"Ado"},
+				"track[0]":     {"Raven Sky"},
+				"album[0]":     {"Raven Sky"},
+				"mbid[0]":      {tc.inputMBID},
+				"timestamp[0]": {"1704067200"},
+			}))
+			if recorder.Code != http.StatusOK {
+				t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
+			}
+
+			deadline := time.Now().Add(5 * time.Second)
+			for time.Now().Before(deadline) {
+				plays, err := database.ListUnpublishedPlays(userID, 10, 0)
+				if err == nil && len(plays) == 1 && plays[0].Attempts >= 1 {
+					break
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+
+			tracks, err := database.GetRecentTracks(userID, 10)
+			if err != nil {
+				t.Fatalf("failed to load saved tracks: %v", err)
+			}
+			if len(tracks) != 1 {
+				t.Fatalf("expected 1 saved track, got %d", len(tracks))
+			}
+			got := tracks[0]
+			if got.RecordingMBID == nil || *got.RecordingMBID != recordingMBID {
+				t.Fatalf("got RecordingMBID=%v, want %s", got.RecordingMBID, recordingMBID)
+			}
+			if got.ReleaseMBID == nil || *got.ReleaseMBID != "99cc17f3-3d4e-4cf7-9569-1a84ac1f9658" {
+				t.Fatalf("got ReleaseMBID=%v, want 99cc17f3-3d4e-4cf7-9569-1a84ac1f9658", got.ReleaseMBID)
+			}
+			if len(got.Artist) != 1 || got.Artist[0].MBID == nil || *got.Artist[0].MBID != "e134b52f-2e9e-4734-9bc3-bea9648d1fa1" {
+				t.Fatalf("got Artist=%+v, want Ado MBID", got.Artist)
+			}
+			if got.ISRC != "JPPO02603857" {
+				t.Fatalf("got ISRC=%q, want JPPO02603857", got.ISRC)
+			}
+			if got.DurationMs != 252000 {
+				t.Fatalf("got DurationMs=%d, want 252000", got.DurationMs)
+			}
+		})
+	}
+}
+
+func TestLastfmCompatCaseInsensitiveMethod(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	_, apiKey := createTestUser(t, database)
+	handler := lastfmCompatTestHandler(t, database)
+
+	recorder := httptest.NewRecorder()
+	handler(recorder, lastfmCompatRequest("track.Scrobble", url.Values{
+		"sk":           {apiKey},
+		"format":       {"json"},
+		"artist[0]":    {"Ado"},
+		"track[0]":     {"Raven Sky"},
+		"timestamp[0]": {"1704067200"},
+	}))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestLastfmCompatKeyFallbackAcrossParams(t *testing.T) {
+	database := setupTestDB(t)
+	defer database.Close()
+
+	_, apiKey := createTestUser(t, database)
+	handler := lastfmCompatTestHandler(t, database)
+
+	t.Run("scrobble falls back from placeholder sk to valid api_key", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		handler(recorder, lastfmCompatRequest("track.scrobble", url.Values{
+			"sk":           {"placeholder-session"},
+			"api_key":      {apiKey},
+			"format":       {"json"},
+			"artist[0]":    {"Ado"},
+			"track[0]":     {"Usseewa"},
+			"timestamp[0]": {"1704067200"},
+		}))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
+		}
+	})
+
+	t.Run("getSession falls back from placeholder token to valid api_key", func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		handler(recorder, lastfmCompatRequest("auth.getSession", url.Values{
+			"token":   {"client-token"},
+			"api_key": {apiKey},
+			"format":  {"json"},
+		}))
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
+		}
+		var response lastfmJSONSessionResponse
+		decodeJSONResponse(t, recorder, &response)
+		if response.Session.Key != apiKey {
+			t.Fatalf("expected session key %q, got %q", apiKey, response.Session.Key)
+		}
+	})
+
+	t.Run("falls back from placeholder params to valid Authorization header", func(t *testing.T) {
+		req := lastfmCompatRequest("track.updateNowPlaying", url.Values{
+			"sk":      {"placeholder-session"},
+			"api_key": {"placeholder-api-key"},
+			"artist":  {"Ado"},
+			"track":   {"Usseewa"},
+			"format":  {"json"},
+		})
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		recorder := httptest.NewRecorder()
+		handler(recorder, req)
+		if recorder.Code != http.StatusOK {
+			t.Fatalf("expected status 200, got %d: %s", recorder.Code, recorder.Body.String())
+		}
+	})
 }

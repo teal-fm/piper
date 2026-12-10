@@ -401,6 +401,32 @@ func (s *hydrateSession) searchDeezerISRCTier() {
 	}
 }
 
+func allArtistsHaveMBID(artists []models.Artist) bool {
+	if len(artists) == 0 {
+		return false
+	}
+	for _, a := range artists {
+		if a.MBID == nil || cleanMBID(*a.MBID) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+// NeedsHydration reports whether a track is missing MusicBrainz identifiers or duration.
+func NeedsHydration(track models.Track) bool {
+	if track.RecordingMBID == nil || cleanMBID(*track.RecordingMBID) == "" {
+		return true
+	}
+	if track.ReleaseMBID == nil || cleanMBID(*track.ReleaseMBID) == "" {
+		return true
+	}
+	if track.DurationMs <= 0 {
+		return true
+	}
+	return !allArtistsHaveMBID(track.Artist)
+}
+
 func (s *hydrateSession) buildResult() (*models.Track, error) {
 	if s.bestResult == nil && s.parentCtx.Err() != nil {
 		return nil, s.parentCtx.Err()
@@ -458,6 +484,16 @@ func (s *hydrateSession) buildResult() (*models.Track, error) {
 		Artist:         artists,
 	}
 
+	if s.track.ReleaseMBID != nil {
+		if explicitRelease := cleanMBID(*s.track.ReleaseMBID); explicitRelease != "" {
+			resTrack.ReleaseMBID = &explicitRelease
+			resTrack.Album = s.track.Album
+			if resTrack.Album == "" && firstResultAlbum != nil {
+				resTrack.Album = firstResultAlbum.Title
+			}
+			return &resTrack, nil
+		}
+	}
 	if firstResultAlbum != nil {
 		resTrack.Album = firstResultAlbum.Title
 		resTrack.ReleaseMBID = &firstResultAlbum.ID
@@ -495,8 +531,23 @@ func HydrateTrackContext(parentCtx context.Context, mb *Service, track models.Tr
 
 	s := newHydrateSession(parentCtx, ctx, mb, track)
 
+	// Tier 0: Direct MBID lookup when a caller supplied one (for example, Last.fm
+	// submissions whose mbid may be either a recording MBID or a track MBID and
+	// still lack artist/release MBIDs).
+	if track.RecordingMBID != nil {
+		if recID := cleanMBID(*track.RecordingMBID); recID != "" {
+			cand, err := mb.LookupRecordingByMBID(ctx, recID)
+			if err != nil {
+				s.handleError(err, "Recording MBID lookup failed for %s", recID)
+			} else if cand != nil {
+				s.bestResult = cand
+				s.lastErr = nil
+			}
+		}
+	}
+
 	// Tier 1: ISRC-only lookup (ISRCs uniquely identify recordings regardless of script/language).
-	if track.ISRC != "" {
+	if s.canContinueMB() && track.ISRC != "" {
 		cand, err := s.lookupByISRC(track.ISRC)
 		if err != nil {
 			mb.logger.Printf("ISRC lookup failed for %s, falling back to full query: %v", track.ISRC, err)
