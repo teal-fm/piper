@@ -137,29 +137,44 @@ func (lbp *ListenBrainzPayload) ConvertToTrack() Track {
 
 		// Set service information
 		if info.MusicService != nil {
-			track.ServiceBaseUrl = *info.MusicService
+			if svc := strings.TrimSpace(*info.MusicService); svc != "" {
+				track.ServiceBaseUrl = svc
+			}
 		}
 		if info.OriginURL != nil {
-			track.URL = *info.OriginURL
-			if track.ServiceBaseUrl == "" {
-				track.ServiceBaseUrl = serviceFromURL(track.URL)
+			if originURL := strings.TrimSpace(*info.OriginURL); originURL != "" {
+				track.URL = originURL
+				if track.ServiceBaseUrl == "" {
+					track.ServiceBaseUrl = serviceFromURL(track.URL)
+				}
 			}
 		}
 		if info.SpotifyID != nil {
-			if strings.Contains(*info.SpotifyID, "://") {
-				track.URL = *info.SpotifyID
-			} else {
-				track.URL = "https://open.spotify.com/track/" + *info.SpotifyID
+			if spotifyID := strings.TrimSpace(*info.SpotifyID); spotifyID != "" {
+				if strings.Contains(spotifyID, "://") {
+					track.URL = spotifyID
+					track.ServiceBaseUrl = "spotify"
+				} else if id := strings.TrimPrefix(spotifyID, "spotify:track:"); id != "" {
+					track.URL = "https://open.spotify.com/track/" + id
+					track.ServiceBaseUrl = "spotify"
+				}
 			}
-			track.ServiceBaseUrl = "spotify"
 		}
 		if track.URL == "" && info.LastFMTrackURL != nil {
-			track.URL = *info.LastFMTrackURL
-			track.ServiceBaseUrl = "last.fm"
+			if lastFMURL := strings.TrimSpace(*info.LastFMTrackURL); lastFMURL != "" {
+				track.URL = lastFMURL
+				track.ServiceBaseUrl = "last.fm"
+			}
 		}
 		if track.URL == "" && info.YoutubeID != nil {
-			track.URL = "https://www.youtube.com/watch?v=" + *info.YoutubeID
-			track.ServiceBaseUrl = "youtube.com"
+			if youtubeID := strings.TrimSpace(*info.YoutubeID); youtubeID != "" {
+				if strings.Contains(youtubeID, "://") {
+					track.URL = youtubeID
+				} else {
+					track.URL = "https://www.youtube.com/watch?v=" + youtubeID
+				}
+				track.ServiceBaseUrl = "youtube.com"
+			}
 		}
 	}
 
