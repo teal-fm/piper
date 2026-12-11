@@ -1,5 +1,21 @@
 # piper
 
+## 0.4.0
+
+### Minor Changes
+
+- **Breaking:** the Docker image now runs as user and group ID `1000` instead of the Alpine system defaults. Existing volumes or bind mounts need their ownership updated, e.g. `docker compose run --rm --user root --entrypoint chown piper -R 1000:1000 /db`. ([#116](https://github.com/teal-fm/piper/pull/116))
+
+### Patch Changes
+
+- Allow the Last.fm-compatible API to fall back across supplied credential parameters (`sk`, `token`, `api_key`, and `Authorization`) when an earlier parameter holds a placeholder value rather than rejecting the request before checking the remaining parameters. ([#119](https://github.com/teal-fm/piper/pull/119))
+
+- Hydrate Last.fm-compatible scrobbles and now-playing updates from MusicBrainz even when the client supplies `mbid`, resolving both recording MBIDs (`rid`) and Last.fm track MBIDs (`tid`) to populate canonical recording, artist, and release MBIDs, ISRC, and duration (falling back to metadata search if the supplied ID does not resolve). ([#117](https://github.com/teal-fm/piper/pull/117))
+
+- Handle uppercase or empty `mbid:` prefixes in `FormatMBIDURI` and reject hostless or query-bearing inputs in `FormatMusicServiceURI`. ([#115](https://github.com/teal-fm/piper/pull/115))
+
+- Ignore empty or whitespace-only `music_service`, `origin_url`, `spotify_id`, `lastfm_track_url`, and `youtube_id` fields in ListenBrainz `additional_info`, and normalize `spotify:track:` URIs and full YouTube URLs without double-prefixing. ([#120](https://github.com/teal-fm/piper/pull/120))
+
 ## 0.3.1
 
 ### Patch Changes
