@@ -507,6 +507,38 @@ func TestComputeStateUpdate_SongRepeat(t *testing.T) {
 			t.Errorf("Expected accumulatedMs to be 5000 after loop, got %d", state.accumulatedMs)
 		}
 	})
+
+	t.Run("crossing both stamp threshold and duration in one poll still stamps", func(t *testing.T) {
+		database := setupTestDB(t)
+		defer database.Close()
+
+		svc := newTestService(database, nil)
+		userID := int64(1)
+
+		track := createTestTrack("Short Song", "Test Artist", "http://spotify/short", 45000, 5000)
+
+		svc.userPlayStates[userID] = &userPlayState{
+			track:         track,
+			accumulatedMs: 20000,
+			lastPollTime:  time.Now().Add(-30 * time.Second),
+			hasStamped:    false,
+			isPaused:      false,
+		}
+
+		resp := &SpotifyTrackResponse{Track: track, IsPlaying: true}
+		action := svc.computeStateUpdate(userID, resp)
+
+		if !action.stampTrack {
+			t.Error("Expected track to be stamped when poll crosses both threshold and duration")
+		}
+		state := svc.userPlayStates[userID]
+		if state.accumulatedMs != 5000 {
+			t.Errorf("Expected accumulatedMs to wrap to 5000 after loop, got %d", state.accumulatedMs)
+		}
+		if state.hasStamped {
+			t.Error("Expected hasStamped to reset to false for the next loop")
+		}
+	})
 }
 
 func TestComputeStateUpdate_StampThreshold(t *testing.T) {
@@ -605,6 +637,33 @@ func TestComputeStateUpdate_EdgeCases(t *testing.T) {
 		// Should not panic, threshold should be max(0, 30000) = 30000
 		if action.stampTrack {
 			t.Error("Should not stamp with 0 accumulated time")
+		}
+	})
+
+	t.Run("zero duration track does not restamp on every poll", func(t *testing.T) {
+		database := setupTestDB(t)
+		defer database.Close()
+
+		svc := newTestService(database, nil)
+		userID := int64(1)
+
+		track := createTestTrack("Local File", "Test Artist", "sp_local_hash", 0, 0)
+		svc.userPlayStates[userID] = &userPlayState{
+			track:         track,
+			accumulatedMs: 35000,
+			lastPollTime:  time.Now().Add(-10 * time.Second),
+			hasStamped:    true,
+			isPaused:      false,
+		}
+
+		resp := &SpotifyTrackResponse{Track: track, IsPlaying: true}
+		action := svc.computeStateUpdate(userID, resp)
+
+		if action.stampTrack {
+			t.Error("Expected already-stamped zero-duration track not to stamp again")
+		}
+		if !svc.userPlayStates[userID].hasStamped {
+			t.Error("Expected hasStamped to remain true for zero-duration track")
 		}
 	})
 
