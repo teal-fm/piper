@@ -27,6 +27,8 @@ type User struct {
 
 	// Apple Music
 	AppleMusicUserToken *string
+	// When Apple started refusing AppleMusicUserToken, or nil while it works.
+	AppleMusicRejectedAt *time.Time
 
 	// atp info
 	ATProtoDID *string
@@ -45,4 +47,17 @@ type User struct {
 
 	CreatedAt time.Time
 	UpdatedAt time.Time
+}
+
+// SpotifyNeedsReconnect reports whether Spotify is linked but piper can no
+// longer get an access token. The refresh token is cleared when Spotify rejects
+// it, and nothing but signing in again brings it back.
+func (u *User) SpotifyNeedsReconnect() bool {
+	return u.SpotifyID != nil && (u.RefreshToken == nil || *u.RefreshToken == "")
+}
+
+// AppleMusicNeedsReconnect reports whether Apple Music is linked but Apple
+// refuses the user token, as it does after a password change.
+func (u *User) AppleMusicNeedsReconnect() bool {
+	return u.AppleMusicUserToken != nil && *u.AppleMusicUserToken != "" && u.AppleMusicRejectedAt != nil
 }

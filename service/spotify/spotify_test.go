@@ -1598,6 +1598,9 @@ func TestRefreshTokenForUser_TransientFailureKeepsRefreshToken(t *testing.T) {
 	if reloaded.RefreshToken == nil || *reloaded.RefreshToken != "refresh" {
 		t.Errorf("RefreshToken = %v, want it kept for the next retry", reloaded.RefreshToken)
 	}
+	if reloaded.SpotifyNeedsReconnect() {
+		t.Error("asked to reconnect over a transient failure")
+	}
 
 	if _, exists := service.userTokens[userID]; exists {
 		t.Error("expected the stale cached access token to be dropped")
@@ -1627,6 +1630,20 @@ func TestRefreshTokenForUser_InvalidGrantClearsRefreshToken(t *testing.T) {
 	}
 	if reloaded.RefreshToken != nil && *reloaded.RefreshToken != "" {
 		t.Errorf("RefreshToken = %v, want the dead token cleared", *reloaded.RefreshToken)
+	}
+	if !reloaded.SpotifyNeedsReconnect() {
+		t.Error("expected the user to be asked to reconnect")
+	}
+
+	// Signing in to the same Spotify account again fixes it.
+	if err := database.UpdateUserToken(userID, "access2", "refresh2", time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("Failed to reconnect: %v", err)
+	}
+	if reloaded, err = database.GetUserByID(userID); err != nil {
+		t.Fatalf("Failed to reload user: %v", err)
+	}
+	if reloaded.SpotifyNeedsReconnect() {
+		t.Error("still asked to reconnect after signing in again")
 	}
 }
 

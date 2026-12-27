@@ -67,6 +67,7 @@ func (db *DB) Initialize() error {
 		listenbrainz_token TEXT,             -- ListenBrainz user token
 		listenbrainz_synced_at TIMESTAMP,     -- Latest ListenBrainz account sync cursor
 		applemusic_user_token TEXT,         -- Apple Music MusicKit user token
+		applemusic_rejected_at TIMESTAMP,   -- When Apple started refusing that token
 		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP, -- Use default
 		updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP  -- Use default
 	)`)
@@ -90,6 +91,7 @@ func (db *DB) Initialize() error {
 		"listenbrainz_username TEXT",
 		"listenbrainz_token TEXT",
 		"listenbrainz_synced_at TIMESTAMP",
+		"applemusic_rejected_at TIMESTAMP",
 	} {
 		name := strings.Fields(column)[0]
 		_, err = db.Exec(`ALTER TABLE users ADD COLUMN ` + column)
@@ -382,6 +384,7 @@ func (db *DB) GetUserByID(ID int64) (*models.User, error) {
 		   listenbrainz_token,
 		   listenbrainz_synced_at,
            applemusic_user_token,
+           applemusic_rejected_at,
            handle,
            display_name,
            avatar_url,
@@ -393,7 +396,7 @@ func (db *DB) GetUserByID(ID int64) (*models.User, error) {
 		&user.AccessToken, &user.RefreshToken, &user.TokenExpiry,
 		&user.LastFMUsername, &user.LastFMAvatarURL,
 		&user.ListenBrainzUsername, &user.ListenBrainzToken, &user.ListenBrainzSyncedAt,
-		&user.AppleMusicUserToken,
+		&user.AppleMusicUserToken, &user.AppleMusicRejectedAt,
 		&user.Handle, &user.DisplayName, &user.AvatarURL, &user.ProfileFetchedAt,
 		&user.CreatedAt, &user.UpdatedAt)
 
@@ -459,7 +462,7 @@ func (db *DB) UpdateAppleMusicUserToken(userID int64, userToken string) error {
 	now := time.Now().UTC()
 	_, err := db.Exec(`
     UPDATE users
-    SET applemusic_user_token = ?, updated_at = ?
+    SET applemusic_user_token = ?, applemusic_rejected_at = NULL, updated_at = ?
     WHERE id = ?`,
 		userToken, now, userID)
 	return err
@@ -470,9 +473,31 @@ func (db *DB) ClearAppleMusicUserToken(userID int64) error {
 	now := time.Now().UTC()
 	_, err := db.Exec(`
         UPDATE users
-        SET applemusic_user_token = NULL, updated_at = ?
+        SET applemusic_user_token = NULL, applemusic_rejected_at = NULL, updated_at = ?
         WHERE id = ?`,
 		now, userID)
+	return err
+}
+
+// MarkAppleMusicTokenRejected records that Apple refuses userToken, keeping the
+// first time it did. It does nothing if the user has linked again since.
+func (db *DB) MarkAppleMusicTokenRejected(userID int64, userToken string) error {
+	now := time.Now().UTC()
+	_, err := db.Exec(`
+        UPDATE users
+        SET applemusic_rejected_at = ?, updated_at = ?
+        WHERE id = ? AND applemusic_user_token = ? AND applemusic_rejected_at IS NULL`,
+		now, now, userID, userToken)
+	return err
+}
+
+// ClearAppleMusicTokenRejected records that Apple accepts the user's token again.
+func (db *DB) ClearAppleMusicTokenRejected(userID int64) error {
+	_, err := db.Exec(`
+        UPDATE users
+        SET applemusic_rejected_at = NULL, updated_at = ?
+        WHERE id = ?`,
+		time.Now().UTC(), userID)
 	return err
 }
 
@@ -481,7 +506,8 @@ func (db *DB) GetAllAppleMusicLinkedUsers() ([]*models.User, error) {
 	rows, err := db.Query(`
         SELECT id, username, email, atproto_did, most_recent_at_session_id,
                spotify_id, access_token, refresh_token, token_expiry,
-               lastfm_username, applemusic_user_token, created_at, updated_at
+               lastfm_username, applemusic_user_token, applemusic_rejected_at,
+               created_at, updated_at
         FROM users
         WHERE applemusic_user_token IS NOT NULL AND applemusic_user_token != ''
         ORDER BY id`)
@@ -501,7 +527,8 @@ func (db *DB) GetAllAppleMusicLinkedUsers() ([]*models.User, error) {
 		if err := rows.Scan(
 			&u.ID, &u.Username, &u.Email, &u.ATProtoDID, &u.MostRecentAtProtoSessionID,
 			&u.SpotifyID, &u.AccessToken, &u.RefreshToken, &u.TokenExpiry,
-			&u.LastFMUsername, &u.AppleMusicUserToken, &u.CreatedAt, &u.UpdatedAt,
+			&u.LastFMUsername, &u.AppleMusicUserToken, &u.AppleMusicRejectedAt,
+			&u.CreatedAt, &u.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}

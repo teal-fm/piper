@@ -1,6 +1,6 @@
 {{ define "components/serviceCard" }}
 <div
-  class="relative flex flex-col gap-1 rounded-xl border p-4 backdrop-blur-sm transition-colors {{ if not .Enabled }}border-neutral-400/20 bg-white/40 dark:bg-neutral-900/40 opacity-50 cursor-default{{ else if .Connected }}border-accent bg-accent/10{{ else }}border-neutral-400/20 bg-white/50 dark:bg-neutral-900/50 hover:border-neutral-400/40{{ end }}">
+  class="relative flex flex-col gap-1 rounded-xl border p-4 backdrop-blur-sm transition-colors {{ if not .Enabled }}border-neutral-400/20 bg-white/40 dark:bg-neutral-900/40 opacity-50 cursor-default{{ else if .NeedsReconnect }}border-red-500/30 bg-white/50 dark:bg-neutral-900/50{{ else if .Connected }}border-accent bg-accent/10{{ else }}border-neutral-400/20 bg-white/50 dark:bg-neutral-900/50 hover:border-neutral-400/40{{ end }}">
   {{ if and .Enabled (not .Connected) }}
   <a class="absolute inset-0 rounded-xl" href="{{ .LinkURL }}">
     <span class="sr-only">Connect {{ .Name }}</span>
@@ -8,7 +8,7 @@
   {{ end }}
 
   <span
-    class="flex items-center gap-2 font-medium {{ if .Connected }}text-accent{{ end }}">
+    class="flex items-center gap-2 font-medium {{ if and .Connected (not .NeedsReconnect) }}text-accent{{ end }}">
     {{ template "components/serviceIcon" .Icon }}
     {{ .Name }}
   </span>
@@ -16,6 +16,7 @@
   {{ if not .Enabled }}
   <span class="text-sm text-neutral-500 dark:text-neutral-400">Unavailable on this server</span>
   {{ else if .Connected }}
+  {{ if or .Account (not .NeedsReconnect) }}
   <span class="inline-flex items-center gap-2 min-w-0 text-sm">
     {{ if .AvatarURL }}
     <img
@@ -29,6 +30,13 @@
       {{ if .Account }}{{ .Account }}{{ else }}Connected{{ end }}
     </span>
   </span>
+  {{ end }}
+  {{ if .NeedsReconnect }}
+  <p class="text-sm text-red-700 dark:text-red-300">
+    Stopped working.{{ if not .LastPlay.IsZero }} Last play recorded {{ formatDate .LastPlay }}.{{ end }}
+    <a class="font-medium underline" href="{{ .LinkURL }}">Reconnect<span class="sr-only"> {{ .Name }}</span></a>
+  </p>
+  {{ end }}
   <form class="mt-1" method="post" action="{{ .UnlinkURL }}">
     <button
       class="text-sm text-neutral-500 dark:text-neutral-400 underline cursor-pointer p-0 bg-transparent hover:text-neutral-900 dark:hover:text-neutral-100"
