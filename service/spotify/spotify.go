@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,21 @@ const maxDeltaMs int64 = 30000
 
 // Maximum delta time that can be skipped upon first appearance of a track.
 const maxSkipDeltaMs int64 = 30000
+
+const (
+	currentlyPlayingURL = "https://api.spotify.com/v1/me/player/currently-playing"
+	tracksURL           = "https://api.spotify.com/v1/tracks/"
+)
+
+// defaultRateLimitWait is used when a 429 has no usable Retry-After. Spotify
+// counts requests over a rolling 30 second window.
+const defaultRateLimitWait = 30 * time.Second
+
+// maxRateLimitWait caps Retry-After, so a bad value can't stop polling for good.
+const maxRateLimitWait = 24 * time.Hour
+
+// errRateLimited is returned while Spotify has asked us to wait.
+var errRateLimited = errors.New("spotify rate limit in effect")
 
 // userPlayState tracks the listening state for a user, including accumulated
 // listening time per track
@@ -66,9 +82,12 @@ type Service struct {
 	} // Added field for playing now service
 	userPlayStates map[int64]*userPlayState
 	userTokens     map[int64]string
-	httpClient     *http.Client
-	mu             sync.RWMutex
-	logger         *log.Logger
+	// When each endpoint may be called again after a 429. The limit is on the
+	// app rather than the user, but some endpoints also have their own.
+	rateLimitedUntil map[string]time.Time
+	httpClient       *http.Client
+	mu               sync.RWMutex
+	logger           *log.Logger
 }
 
 func NewSpotifyService(database *db.DB, atprotoAuthService *atprotoauth.AuthService, musicBrainzService *musicbrainz.Service, playingNowService interface {
@@ -84,6 +103,7 @@ func NewSpotifyService(database *db.DB, atprotoAuthService *atprotoauth.AuthServ
 		playingNowService:  playingNowService,
 		userPlayStates:     make(map[int64]*userPlayState),
 		userTokens:         make(map[int64]string),
+		rateLimitedUntil:   make(map[string]time.Time),
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
@@ -464,7 +484,44 @@ func generateLocalHash(track *models.Track) string {
 	return fmt.Sprintf("sp_local_%x", hash)
 }
 
-func (s *Service) makeSpotifyRequest(url string, userID int64, result any) error {
+// parseRetryAfter reads a Retry-After value in seconds.
+func parseRetryAfter(value string) time.Duration {
+	seconds, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || seconds <= 0 {
+		return defaultRateLimitWait
+	}
+	if seconds > int(maxRateLimitWait/time.Second) {
+		return maxRateLimitWait
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// rateLimitWait returns how long is left before endpoint may be called again,
+// or 0 when it isn't rate limited.
+func (s *Service) rateLimitWait(endpoint string) time.Duration {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return max(time.Until(s.rateLimitedUntil[endpoint]), 0)
+}
+
+func (s *Service) setRateLimit(endpoint string, wait time.Duration) {
+	s.mu.Lock()
+	if s.rateLimitedUntil == nil {
+		s.rateLimitedUntil = make(map[string]time.Time)
+	}
+	s.rateLimitedUntil[endpoint] = time.Now().Add(wait)
+	s.mu.Unlock()
+
+	s.logger.Printf("Spotify rate limited %s, waiting %s before calling it again", endpoint, wait)
+}
+
+// makeSpotifyRequest calls endpoint, with id appended when there is one. The
+// two are separate so a rate limit on one track applies to all of them.
+func (s *Service) makeSpotifyRequest(endpoint, id string, userID int64, result any) error {
+	if wait := s.rateLimitWait(endpoint); wait > 0 {
+		return fmt.Errorf("%w for another %s", errRateLimited, wait.Round(time.Second))
+	}
+
 	s.mu.RLock()
 	token, exists := s.userTokens[userID]
 	s.mu.RUnlock()
@@ -473,7 +530,7 @@ func (s *Service) makeSpotifyRequest(url string, userID int64, result any) error
 		return fmt.Errorf("no access token for user %d", userID)
 	}
 
-	req, err := http.NewRequest("GET", url, nil)
+	req, err := http.NewRequest("GET", endpoint+id, nil)
 
 	if err != nil {
 		return err
@@ -508,6 +565,13 @@ func (s *Service) makeSpotifyRequest(url string, userID int64, result any) error
 			token = newAccessToken                           // Update token for the next attempt
 			req.Header.Set("Authorization", "Bearer "+token) // Update header for retry
 			continue                                         // Go to next attempt in the loop
+		}
+
+		if resp.StatusCode == http.StatusTooManyRequests {
+			wait := parseRetryAfter(resp.Header.Get("Retry-After"))
+			resp.Body.Close()
+			s.setRateLimit(endpoint, wait)
+			return fmt.Errorf("%w for another %s", errRateLimited, wait)
 		}
 
 		// If it's not 200 or 204, or if it's 401 on the second attempt, break and return error
@@ -582,7 +646,7 @@ func (s *Service) FetchCurrentTrack(userID int64) (*SpotifyTrackResponse, error)
 		IsPlaying  bool `json:"is_playing"`
 	}
 
-	if err := s.makeSpotifyRequest("https://api.spotify.com/v1/me/player/currently-playing", userID, &response); err != nil {
+	if err := s.makeSpotifyRequest(currentlyPlayingURL, "", userID, &response); err != nil {
 		return nil, err
 	}
 
@@ -662,7 +726,7 @@ func (s *Service) getTrackISRC(id string, userID int64) string {
 		} `json:"external_ids"`
 	}
 
-	if err := s.makeSpotifyRequest("https://api.spotify.com/v1/tracks/"+id, userID, &response); err != nil {
+	if err := s.makeSpotifyRequest(tracksURL, id, userID, &response); err != nil {
 		s.logger.Printf("Could not look up ISRC for track %s for user %d: %v", id, userID, err)
 		return ""
 	}
@@ -846,6 +910,13 @@ func (s *Service) fetchAllUserTracks(ctx context.Context) {
 		if ctx.Err() != nil {
 			s.logger.Printf("Context cancelled before starting fetch for user id %d.", userID)
 			break // Exit loop if context is cancelled
+		}
+
+		// The remaining users would be refused too, and asking anyway can
+		// extend the limit. They're picked up again once it has passed.
+		if wait := s.rateLimitWait(currentlyPlayingURL); wait > 0 {
+			s.logger.Printf("Skipping Spotify polling for another %s (rate limited)", wait.Round(time.Second))
+			break
 		}
 
 		s.fetchTrackForUser(ctx, userID)
