@@ -153,6 +153,9 @@ func main() {
 		if err := listenbrainz.ValidateAPIURL(viper.GetString("listenbrainz.api_url")); err != nil {
 			log.Fatal(err)
 		}
+		if err := listenbrainz.ValidateLiveURL(viper.GetString("listenbrainz.live_url")); err != nil {
+			log.Fatal(err)
+		}
 		contactURL := viper.GetString("server.root_url")
 		if contactURL == "" {
 			contactURL = "https://teal.fm"
@@ -272,8 +275,13 @@ func main() {
 
 	if listenBrainzService != nil {
 		listenBrainzInterval := time.Duration(viper.GetInt("listenbrainz.interval_seconds")) * time.Second
-		go listenBrainzService.StartListeningTracker(listenBrainzInterval)
-		log.Println("ListenBrainz listening tracker started")
+		if liveURL := strings.TrimSpace(viper.GetString("listenbrainz.live_url")); liveURL != "" {
+			go listenBrainzService.StartLiveTracker(context.Background(), liveURL, listenBrainzInterval)
+			log.Println("ListenBrainz live tracker started")
+		} else {
+			go listenBrainzService.StartListeningTracker(listenBrainzInterval)
+			log.Println("ListenBrainz listening tracker started")
+		}
 	}
 
 	// Start Apple Music tracker if service is configured

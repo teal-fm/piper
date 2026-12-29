@@ -4,6 +4,7 @@ go 1.26.10
 
 require (
 	github.com/bluesky-social/indigo v0.0.0-20251003000214-3259b215110e
+	github.com/coder/websocket v1.8.17
 	github.com/dlclark/regexp2 v1.11.5
 	github.com/ikawaha/kagome-dict/ipa v1.2.7
 	github.com/ikawaha/kagome/v2 v2.11.1
