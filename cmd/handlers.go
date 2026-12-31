@@ -66,8 +66,8 @@ func home(database *db.DB, pg *pages.Pages, lastfmService *lastfm.Service, atpro
 	}
 }
 
-// withLastPlays adds when the services that need reconnecting last recorded a
-// play. Best-effort: the card leaves the date out when it isn't known.
+// withLastPlays adds when the linked services that stopped working, or that the
+// server no longer offers, last recorded a play. Best-effort: the card leaves the date out when it isn't known.
 func withLastPlays(database *db.DB, userID int64, nav pages.NavBar) pages.NavBar {
 	lastPlay := func(source db.TrackSource) time.Time {
 		track, err := database.GetLatestTrackForService(userID, source)
@@ -80,10 +80,10 @@ func withLastPlays(database *db.DB, userID int64, nav pages.NavBar) pages.NavBar
 		return track.Timestamp
 	}
 
-	if nav.SpotifyNeedsReconnect {
+	if nav.SpotifyNeedsReconnect || nav.SpotifyConnected && !nav.SpotifyEnabled {
 		nav.SpotifyLastPlay = lastPlay(db.SourceSpotify)
 	}
-	if nav.AppleMusicNeedsReconnect {
+	if nav.AppleMusicNeedsReconnect || nav.AppleMusicConnected && !nav.AppleMusicEnabled {
 		nav.AppleMusicLastPlay = lastPlay(db.SourceAppleMusic)
 	}
 	return nav

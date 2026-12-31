@@ -479,3 +479,78 @@ func TestServiceCardNeedsReconnect(t *testing.T) {
 		}
 	})
 }
+
+// Turning a service off strands whoever linked it: asking them to reconnect
+// can't work, so the card says what does.
+func TestServiceCardLinkedButUnavailable(t *testing.T) {
+	const instead = "You can still record plays through"
+	render := func(t *testing.T, nav NavBar) string {
+		t.Helper()
+		nav.IsLoggedIn = true
+		var buf bytes.Buffer
+		if err := NewPages().Execute("home", &buf, homeParams{NavBar: nav}); err != nil {
+			t.Fatalf("failed to render home: %v", err)
+		}
+		return buf.String()
+	}
+
+	stranded := NavBar{
+		SpotifyConnected:      true,
+		SpotifyNeedsReconnect: true,
+		SpotifyLastPlay:       time.Date(2026, 10, 3, 9, 0, 0, 0, time.UTC),
+		LastFMEnabled:         true,
+		ListenBrainzEnabled:   true,
+	}
+
+	t.Run("points to both scrobblers", func(t *testing.T) {
+		out := render(t, stranded)
+		for _, want := range []string{
+			"Unavailable on this server. Last play recorded Oct 3, 2026.",
+			instead,
+			`<a class="font-medium underline" href="/link-lastfm">Last.fm</a> or <a class="font-medium underline" href="/link-listenbrainz">ListenBrainz</a>.`,
+			`method="post" action="/unlink-spotify"`,
+		} {
+			if !strings.Contains(out, want) {
+				t.Errorf("missing %q", want)
+			}
+		}
+		for _, absent := range []string{"Reconnect", "Stopped working", `href="/login/spotify"`} {
+			if strings.Contains(out, absent) {
+				t.Errorf("unexpected %q for a service that is off", absent)
+			}
+		}
+	})
+
+	t.Run("only offers what the server has", func(t *testing.T) {
+		nav := stranded
+		nav.LastFMEnabled = false
+		out := render(t, nav)
+		if !strings.Contains(out, `href="/link-listenbrainz">ListenBrainz</a>.`) || strings.Contains(out, "/link-lastfm") {
+			t.Error("want ListenBrainz alone")
+		}
+	})
+
+	t.Run("nothing to offer", func(t *testing.T) {
+		nav := stranded
+		nav.LastFMEnabled, nav.ListenBrainzEnabled = false, false
+		if out := render(t, nav); strings.Contains(out, instead) {
+			t.Error("offered another way with none available")
+		}
+	})
+
+	t.Run("already has another way", func(t *testing.T) {
+		nav := stranded
+		nav.LastFMConnected, nav.LastFMUsername = true, "charles"
+		if out := render(t, nav); strings.Contains(out, instead) {
+			t.Error("offered another way to someone who has one")
+		}
+	})
+
+	t.Run("not linked", func(t *testing.T) {
+		nav := stranded
+		nav.SpotifyConnected, nav.SpotifyNeedsReconnect = false, false
+		if out := render(t, nav); strings.Contains(out, instead) || strings.Contains(out, "/unlink-spotify") {
+			t.Error("a service that was never linked asks for something")
+		}
+	})
+}

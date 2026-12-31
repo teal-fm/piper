@@ -1,0 +1,9 @@
+{{ define "components/serviceUnlink" }}
+<form class="mt-1" method="post" action="{{ .UnlinkURL }}">
+  <button
+    class="text-sm text-neutral-500 dark:text-neutral-400 underline cursor-pointer p-0 bg-transparent hover:text-neutral-900 dark:hover:text-neutral-100"
+    type="submit">
+    Unlink<span class="sr-only"> {{ .Name }}</span>
+  </button>
+</form>
+{{ end }}

@@ -215,7 +215,8 @@ type NavBar struct {
 	ListenBrainzConnected bool
 	AppleMusicConnected   bool
 	// *NeedsReconnect report whether a linked service has stopped accepting the
-	// user's sign-in. *LastPlay is the last play from it, if there is one.
+	// user's sign-in. *LastPlay is the last play from a linked service that has
+	// stopped working or been turned off, if there is one.
 	SpotifyNeedsReconnect    bool
 	SpotifyLastPlay          time.Time
 	AppleMusicNeedsReconnect bool
@@ -288,12 +289,21 @@ type ServiceCard struct {
 	// NeedsReconnect is only ever set on a connected service.
 	NeedsReconnect bool
 	LastPlay       time.Time
+	// Instead lists other ways to record plays. It is only ever set on a
+	// connected service that the server no longer offers.
+	Instead []ServiceLink
+}
+
+// ServiceLink points at the page that connects a service.
+type ServiceLink struct {
+	Name string
+	URL  string
 }
 
 // Services are the available music services that we can scrobble
 // from; Apple Music doesn't actually give us a username.
 func (n NavBar) Services() []ServiceCard {
-	return []ServiceCard{
+	cards := []ServiceCard{
 		{
 			Name:      "Spotify",
 			Icon:      "spotify",
@@ -337,4 +347,28 @@ func (n NavBar) Services() []ServiceCard {
 			UnlinkURL: "/unlink-listenbrainz",
 		},
 	}
+
+	instead := n.scrobblers()
+	for i := range cards {
+		if cards[i].Connected && !cards[i].Enabled {
+			cards[i].Instead = instead
+		}
+	}
+	return cards
+}
+
+// scrobblers are the services that can record plays from any music app and
+// that the user could connect now. There are none once one is connected.
+func (n NavBar) scrobblers() []ServiceLink {
+	if n.LastFMEnabled && n.LastFMConnected || n.ListenBrainzEnabled && n.ListenBrainzConnected {
+		return nil
+	}
+	var links []ServiceLink
+	if n.LastFMEnabled {
+		links = append(links, ServiceLink{Name: "Last.fm", URL: "/link-lastfm"})
+	}
+	if n.ListenBrainzEnabled {
+		links = append(links, ServiceLink{Name: "ListenBrainz", URL: "/link-listenbrainz"})
+	}
+	return links
 }

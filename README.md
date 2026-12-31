@@ -39,7 +39,7 @@ You now have to bring your own private key to run piper. Can do this via goat `g
 - `SERVER_HOST` - The server host. `localhost` is fine here, or `0.0.0.0` for docker
 - `SERVER_ROOT_URL` - This needs to be the pubically accessible url created in [Setup](#setup). Like `https://piper.teal.fm`
 
-- `ENABLE_SPOTIFY` - Enables Spotify integration and validates envs
+- `ENABLE_SPOTIFY` - Enables Spotify integration and validates envs. If your Spotify app has lost API access, set this to `false`: people who linked Spotify are then pointed to another way to record plays instead of being asked to reconnect
 - `ENABLE_LASTFM` - Enables Last.fm integration and validates envs
 - `ENABLE_LISTENBRAINZ` - Enables ListenBrainz account linking and listen syncing
 - `ENABLE_APPLEMUSIC` - Enables Apple Music integration and validates envs
