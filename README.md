@@ -59,6 +59,7 @@ You now have to bring your own private key to run piper. Can do this via goat `g
 
 - `LISTENBRAINZ_API_URL` - ListenBrainz API base URL. Defaults to `https://api.listenbrainz.org`
 - `LISTENBRAINZ_INTERVAL_SECONDS` - Seconds between ListenBrainz checks. Defaults to `30`
+- `LISTENBRAINZ_LIVE_URL` - Follow linked accounts over ListenBrainz's live feed instead of checking each one, for example `wss://listenbrainz.org/socket.io/`. Off by default. The feed isn't part of ListenBrainz's documented API, so check with them before turning it on
 
 - `TRACKER_INTERVAL` - How long between checks to see if the registered users are listening to new music
 - `DB_PATH` - Path for the sqlite db. If you are using the docker compose probably want `/db/piper.db` to persist data

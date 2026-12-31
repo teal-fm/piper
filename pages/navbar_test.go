@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/spf13/viper"
 	"github.com/teal-fm/piper/models"
 )
 
@@ -414,6 +415,67 @@ func TestHomeBuildTime(t *testing.T) {
 		}
 		if strings.Contains(out, "UTC") {
 			t.Error("did not expect a timezone with no build time")
+		}
+	})
+}
+
+func TestServiceCardNeedsReconnect(t *testing.T) {
+	viper.Set("enable_spotify", true)
+	viper.Set("enable_applemusic", true)
+	t.Cleanup(func() {
+		viper.Set("enable_spotify", nil)
+		viper.Set("enable_applemusic", nil)
+	})
+
+	rejected := time.Date(2026, 10, 4, 9, 0, 0, 0, time.UTC)
+	render := func(t *testing.T, user *models.User, lastPlay time.Time) string {
+		t.Helper()
+		nav := NewNavBar(user, true)
+		nav.SpotifyLastPlay, nav.AppleMusicLastPlay = lastPlay, lastPlay
+		var buf bytes.Buffer
+		if err := NewPages().Execute("home", &buf, homeParams{NavBar: nav}); err != nil {
+			t.Fatalf("failed to render home: %v", err)
+		}
+		return buf.String()
+	}
+
+	t.Run("both working", func(t *testing.T) {
+		out := render(t, &models.User{SpotifyID: ptr("s"), Username: ptr("charles"), RefreshToken: ptr("r"), AppleMusicUserToken: ptr("a")}, rejected)
+		if strings.Contains(out, "Stopped working") {
+			t.Error("a working service says it stopped working")
+		}
+	})
+
+	t.Run("both stopped", func(t *testing.T) {
+		out := render(t, &models.User{SpotifyID: ptr("s"), Username: ptr("charles"), AppleMusicUserToken: ptr("a"), AppleMusicRejectedAt: &rejected}, time.Date(2026, 10, 3, 9, 0, 0, 0, time.UTC))
+		if got := strings.Count(out, "Stopped working. Last play recorded Oct 3, 2026."); got != 2 {
+			t.Errorf("found %d notices with the last play, want 2", got)
+		}
+		for _, link := range []string{`href="/login/spotify"`, `href="/link-applemusic"`} {
+			if !strings.Contains(out, link) {
+				t.Errorf("no reconnect link %s", link)
+			}
+		}
+		if strings.Contains(out, "border-accent bg-accent/10") || strings.Contains(out, "Connected\n") {
+			t.Error("a service that stopped working still looks connected")
+		}
+		for _, action := range []string{`action="/unlink-spotify"`, `action="/unlink-applemusic"`} {
+			if !strings.Contains(out, action) {
+				t.Errorf("no way to unlink: %s", action)
+			}
+		}
+	})
+
+	t.Run("no plays yet", func(t *testing.T) {
+		out := render(t, &models.User{SpotifyID: ptr("s")}, time.Time{})
+		if !strings.Contains(out, "Stopped working.") || strings.Contains(out, "Last play recorded") {
+			t.Error("want the notice without a date")
+		}
+	})
+
+	t.Run("not linked", func(t *testing.T) {
+		if out := render(t, &models.User{}, time.Time{}); strings.Contains(out, "Stopped working") {
+			t.Error("a service that isn't linked says it stopped working")
 		}
 	})
 }

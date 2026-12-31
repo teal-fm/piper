@@ -144,6 +144,9 @@ func (p *Pages) funcMap() template.FuncMap {
 			}
 			return t.Format("Jan 02, 2006 15:04")
 		},
+		"formatDate": func(t time.Time) string {
+			return t.Format("Jan 2, 2006")
+		},
 	}
 }
 
@@ -211,6 +214,12 @@ type NavBar struct {
 	LastFMConnected       bool
 	ListenBrainzConnected bool
 	AppleMusicConnected   bool
+	// *NeedsReconnect report whether a linked service has stopped accepting the
+	// user's sign-in. *LastPlay is the last play from it, if there is one.
+	SpotifyNeedsReconnect    bool
+	SpotifyLastPlay          time.Time
+	AppleMusicNeedsReconnect bool
+	AppleMusicLastPlay       time.Time
 }
 
 // NewNavBar builds the shared nav params from the current user, which may be
@@ -254,6 +263,8 @@ func NewNavBar(user *models.User, isLoggedIn bool) NavBar {
 	nav.LastFMConnected = nav.LastFMUsername != ""
 	nav.ListenBrainzConnected = nav.ListenBrainzUsername != ""
 	nav.AppleMusicConnected = user.AppleMusicUserToken != nil
+	nav.SpotifyNeedsReconnect = user.SpotifyNeedsReconnect()
+	nav.AppleMusicNeedsReconnect = user.AppleMusicNeedsReconnect()
 
 	return nav
 }
@@ -274,6 +285,9 @@ type ServiceCard struct {
 	AvatarURL string
 	LinkURL   string
 	UnlinkURL string
+	// NeedsReconnect is only ever set on a connected service.
+	NeedsReconnect bool
+	LastPlay       time.Time
 }
 
 // Services are the available music services that we can scrobble
@@ -288,6 +302,9 @@ func (n NavBar) Services() []ServiceCard {
 			Account:   n.SpotifyUsername,
 			LinkURL:   "/login/spotify",
 			UnlinkURL: "/unlink-spotify",
+
+			NeedsReconnect: n.SpotifyNeedsReconnect,
+			LastPlay:       n.SpotifyLastPlay,
 		},
 		{
 			Name:      "Last.fm",
@@ -306,6 +323,9 @@ func (n NavBar) Services() []ServiceCard {
 			Connected: n.AppleMusicConnected,
 			LinkURL:   "/link-applemusic",
 			UnlinkURL: "/unlink-applemusic",
+
+			NeedsReconnect: n.AppleMusicNeedsReconnect,
+			LastPlay:       n.AppleMusicLastPlay,
 		},
 		{
 			Name:      "ListenBrainz",

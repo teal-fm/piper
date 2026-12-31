@@ -148,12 +148,19 @@ func (s *Service) syncAllUsers(ctx context.Context) {
 		return
 	}
 
-	linked := make(map[int64]struct{}, len(users))
 	for _, user := range users {
-		linked[user.ID] = struct{}{}
 		if err := s.SyncUser(ctx, user); err != nil {
 			s.logger.Printf("Could not sync user %d: %v", user.ID, err)
 		}
+	}
+	s.forgetUnlinked(users)
+}
+
+// forgetUnlinked drops transient state for accounts that are no longer linked.
+func (s *Service) forgetUnlinked(users []*models.User) {
+	linked := make(map[int64]struct{}, len(users))
+	for _, user := range users {
+		linked[user.ID] = struct{}{}
 	}
 
 	s.mu.Lock()
@@ -222,7 +229,13 @@ func (s *Service) syncPlayingNow(ctx context.Context, user *models.User) error {
 		return nil
 	}
 
-	track := syncedTrack(&response.Payload.Listens[0])
+	return s.publishPlayingNow(ctx, user, &response.Payload.Listens[0])
+}
+
+// publishPlayingNow puts a playing-now listen on the user's profile, unless it's
+// the one already there.
+func (s *Service) publishPlayingNow(ctx context.Context, user *models.User, listen *models.ListenBrainzPayload) error {
+	track := syncedTrack(listen)
 	s.enrichTrack(ctx, &track)
 	track.HasStamped = false
 	signature := nowPlayingSignature(&track)
@@ -232,6 +245,9 @@ func (s *Service) syncPlayingNow(ctx context.Context, user *models.User) error {
 	s.mu.Unlock()
 	if unchanged {
 		return nil
+	}
+	if err := s.db.CheckListenBrainzLink(user); err != nil {
+		return err
 	}
 	cid, err := s.playingNowService.PublishPlayingNowWithCID(ctx, user.ID, &track)
 	if err != nil {
@@ -373,7 +389,7 @@ func (s *Service) syncListens(ctx context.Context, user *models.User) error {
 		}
 
 		s.enrichTrack(ctx, &track)
-		trackID, err := s.db.SaveListenBrainzTrack(user.ID, sourceIdentity, &track)
+		trackID, err := s.db.SaveListenBrainzTrack(user, sourceIdentity, &track)
 		if err != nil {
 			return fmt.Errorf("saving %s by %s: %w", track.Name, artistName, err)
 		}
@@ -384,7 +400,7 @@ func (s *Service) syncListens(ctx context.Context, user *models.User) error {
 		}
 	}
 	if !newest.IsZero() {
-		if err := s.db.SaveListenBrainzSyncTimestamp(user.ID, newest); err != nil {
+		if err := s.db.SaveListenBrainzSyncTimestamp(user, newest); err != nil {
 			return err
 		}
 		advanceUserCursor(user, newest)

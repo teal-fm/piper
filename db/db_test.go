@@ -342,3 +342,68 @@ func TestCursorsTimestampScopesToSource(t *testing.T) {
 		t.Fatalf("got %v want %v", got, want)
 	}
 }
+
+func TestAppleMusicTokenRejected(t *testing.T) {
+	db := newTestDB(t)
+	uid := createTestUser(t, db)
+	if err := db.UpdateAppleMusicUserToken(uid, "old"); err != nil {
+		t.Fatalf("link: %v", err)
+	}
+
+	rejectedAt := func() *time.Time {
+		t.Helper()
+		user, err := db.GetUserByID(uid)
+		if err != nil {
+			t.Fatalf("get user: %v", err)
+		}
+		linked, err := db.GetAllAppleMusicLinkedUsers()
+		if err != nil || len(linked) != 1 {
+			t.Fatalf("linked users = %v, %v", linked, err)
+		}
+		if (user.AppleMusicRejectedAt == nil) != (linked[0].AppleMusicRejectedAt == nil) {
+			t.Fatalf("queries disagree: %v and %v", user.AppleMusicRejectedAt, linked[0].AppleMusicRejectedAt)
+		}
+		return user.AppleMusicRejectedAt
+	}
+	mark := func(token string) {
+		t.Helper()
+		if err := db.MarkAppleMusicTokenRejected(uid, token); err != nil {
+			t.Fatalf("mark: %v", err)
+		}
+	}
+
+	if got := rejectedAt(); got != nil {
+		t.Fatalf("rejected at %v before any rejection", got)
+	}
+
+	mark("old")
+	first := rejectedAt()
+	if first == nil {
+		t.Fatal("rejection wasn't recorded")
+	}
+	mark("old")
+	if got := rejectedAt(); got == nil || !got.Equal(*first) {
+		t.Errorf("rejected at %v, want the first time kept (%v)", got, first)
+	}
+
+	if err := db.ClearAppleMusicTokenRejected(uid, "old"); err != nil {
+		t.Fatalf("clear: %v", err)
+	}
+	if got := rejectedAt(); got != nil {
+		t.Errorf("rejected at %v after clearing", got)
+	}
+
+	// Linking again starts fresh, and a poll that began with the old token
+	// can't mark the new one.
+	mark("old")
+	if err := db.UpdateAppleMusicUserToken(uid, "new"); err != nil {
+		t.Fatalf("relink: %v", err)
+	}
+	if got := rejectedAt(); got != nil {
+		t.Errorf("rejected at %v after linking again", got)
+	}
+	mark("old")
+	if got := rejectedAt(); got != nil {
+		t.Errorf("the old token's rejection was recorded against the new one")
+	}
+}

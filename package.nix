@@ -5,7 +5,7 @@ buildGo127Module {
 
   src = source;
 
-  vendorHash = "sha256-uMDAPGy+C050sBYY2HAABYv4/sF06253p3jITFS44Wc=";
+  vendorHash = "sha256-8k4Dh6CDbNztjW8WCzwJ/IAePFN9zGNyNcOJRUXuzls=";
 
   nativeBuildInputs = [ tailwindcss_4 ];
 

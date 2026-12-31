@@ -172,11 +172,11 @@ func TestSyncListensIncludesLatestSecond(t *testing.T) {
 		ArtistName: "Artist", TrackName: "Already stored",
 	}}
 	storedTrack := syncedTrack(&storedListen)
-	if _, err := database.SaveListenBrainzTrack(user.ID, listenSourceIdentity(&storedListen), &storedTrack); err != nil {
+	if _, err := database.SaveListenBrainzTrack(user, listenSourceIdentity(&storedListen), &storedTrack); err != nil {
 		t.Fatal(err)
 	}
 	timestamp := time.Unix(listenedAt, 0).UTC()
-	if err := database.SaveListenBrainzSyncTimestamp(user.ID, timestamp); err != nil {
+	if err := database.SaveListenBrainzSyncTimestamp(user, timestamp); err != nil {
 		t.Fatal(err)
 	}
 	user.ListenBrainzSyncedAt = &timestamp
@@ -285,10 +285,10 @@ func TestSyncListensRecognizesLegacyMappedIdentity(t *testing.T) {
 			// This is the key written by Piper v0.2.1 for the above payload.
 			const previousKey = "ddf05968b2273bb47d614223dda91bf3afc01ed86ddbb8f1e726096499096989"
 			track := syncedTrack(&listen)
-			if _, err := database.SaveListenBrainzTrack(user.ID, previousKey, &track); err != nil {
+			if _, err := database.SaveListenBrainzTrack(user, previousKey, &track); err != nil {
 				t.Fatal(err)
 			}
-			if err := database.SaveListenBrainzSyncTimestamp(user.ID, track.Timestamp); err != nil {
+			if err := database.SaveListenBrainzSyncTimestamp(user, track.Timestamp); err != nil {
 				t.Fatal(err)
 			}
 			user, err := database.GetUserByID(user.ID)
@@ -369,7 +369,7 @@ func TestSyncListensReservesLegacyKeysForExactMatches(t *testing.T) {
 				}
 			}
 			track := syncedTrack(&explicit)
-			if _, err := database.SaveListenBrainzTrack(user.ID, listenIdentity(&explicit, legacyRecording), &track); err != nil {
+			if _, err := database.SaveListenBrainzTrack(user, listenIdentity(&explicit, legacyRecording), &track); err != nil {
 				t.Fatal(err)
 			}
 			listens := []models.ListenBrainzPayload{explicit, mapped}
@@ -422,7 +422,7 @@ func TestSyncListensKeepsDistinctMSIDsAtLegacyBoundary(t *testing.T) {
 		},
 	}
 	track := syncedTrack(&legacy)
-	if _, err := database.SaveListenBrainzTrack(user.ID, listenIdentity(&legacy, "same-mapping"), &track); err != nil {
+	if _, err := database.SaveListenBrainzTrack(user, listenIdentity(&legacy, "same-mapping"), &track); err != nil {
 		t.Fatal(err)
 	}
 
@@ -467,7 +467,7 @@ func TestSyncListensRecoversLegacyEmptyRecording(t *testing.T) {
 				},
 			}
 			track := syncedTrack(&listen)
-			if _, err := database.SaveListenBrainzTrack(user.ID, listenIdentity(&listen, ""), &track); err != nil {
+			if _, err := database.SaveListenBrainzTrack(user, listenIdentity(&listen, ""), &track); err != nil {
 				t.Fatal(err)
 			}
 			listen.TrackMetadata.AdditionalInfo.RecordingMBID = &tc.submitted

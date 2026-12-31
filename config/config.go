@@ -31,6 +31,7 @@ func Load() {
 	viper.SetDefault("enable_applemusic", true)
 	viper.SetDefault("listenbrainz.api_url", "https://api.listenbrainz.org")
 	viper.SetDefault("listenbrainz.interval_seconds", 30)
+	viper.SetDefault("listenbrainz.live_url", "")
 
 	// Apple Music defaults
 	viper.SetDefault("applemusic.team_id", "")

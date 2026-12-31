@@ -34,7 +34,7 @@ func TestListenBrainzAccountLifecycle(t *testing.T) {
 		t.Fatalf("linked account was not loaded: %+v", user)
 	}
 	syncedAt := time.Unix(123, 0).UTC()
-	if err := database.SaveListenBrainzSyncTimestamp(userID, syncedAt); err != nil {
+	if err := database.SaveListenBrainzSyncTimestamp(user, syncedAt); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.LinkListenBrainz(userID, "listener", "new-secret"); err != nil {
@@ -44,10 +44,17 @@ func TestListenBrainzAccountLifecycle(t *testing.T) {
 	if err != nil || user.ListenBrainzSyncedAt == nil || !user.ListenBrainzSyncedAt.Equal(syncedAt) {
 		t.Fatalf("same-account relink reset sync cursor: %+v, %v", user, err)
 	}
+	old := user
 	if err := database.LinkListenBrainz(userID, "different-listener", "new-secret"); err != nil {
 		t.Fatal(err)
 	}
 	user, err = database.GetUserByID(userID)
+	if err := database.SaveListenBrainzSyncTimestamp(old, syncedAt); err != ErrListenBrainzLinkChanged {
+		t.Fatalf("stale cursor update: %v", err)
+	}
+	if _, err := database.SaveListenBrainzTrack(old, "old", &models.Track{}); err != ErrListenBrainzLinkChanged {
+		t.Fatalf("stale insert: %v", err)
+	}
 	if err != nil || user.ListenBrainzSyncedAt != nil {
 		t.Fatalf("replacement account kept sync cursor: %+v, %v", user, err)
 	}

@@ -28,6 +28,14 @@ import (
 	"github.com/teal-fm/piper/service/musicbrainz"
 )
 
+// How many polls in a row Apple has to refuse a user token before we tell the
+// user, so that one odd response doesn't ask them to link again.
+const rejectionsBeforeNotice = 3
+
+// errUserTokenRejected marks a response refusing the Music User Token. Apple
+// answers 403 for that, and 401 when our own developer token is the problem.
+var errUserTokenRejected = errors.New("music user token rejected")
+
 type Service struct {
 	teamID         string
 	keyID          string
@@ -51,6 +59,9 @@ type Service struct {
 	}
 	httpClient *http.Client
 	logger     *log.Logger
+
+	// Polls in a row that were refused, by user. Only the tracker uses it.
+	rejections map[int64]tokenRejections
 }
 
 func NewService(teamID, keyID, privateKeyPath string) *Service {
@@ -372,6 +383,9 @@ func (s *Service) FetchRecentPlayedTracks(ctx context.Context, userToken string,
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
+	if resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: %w", errUserTokenRejected, newAppleMusicAPIError(resp.Status, bodyBytes))
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, newAppleMusicAPIError(resp.Status, bodyBytes)
 	}
@@ -560,7 +574,48 @@ func (s *Service) populateCatalogMetadata(ctx context.Context, userToken string,
 	return nil
 }
 
-// ProcessUser checks for new Apple Music tracks and processes them
+type tokenRejections struct {
+	fingerprint [sha256.Size]byte
+	count       int
+}
+
+// noteTokenResult keeps track of whether Apple still accepts the user's token.
+// Any other failure says nothing about it, so those change nothing.
+func (s *Service) noteTokenResult(user *models.User, err error) {
+	if err == nil {
+		delete(s.rejections, user.ID)
+		if user.AppleMusicRejectedAt != nil {
+			if err := s.DB.ClearAppleMusicTokenRejected(user.ID, *user.AppleMusicUserToken); err != nil {
+				s.logger.Printf("failed to clear rejected token for user %d: %v", user.ID, err)
+			}
+		}
+		return
+	}
+
+	if !errors.Is(err, errUserTokenRejected) || user.AppleMusicRejectedAt != nil {
+		return
+	}
+
+	if s.rejections == nil {
+		s.rejections = make(map[int64]tokenRejections)
+	}
+	fingerprint := sha256.Sum256([]byte(*user.AppleMusicUserToken))
+	streak := s.rejections[user.ID]
+	if streak.fingerprint != fingerprint {
+		streak = tokenRejections{fingerprint: fingerprint}
+	}
+	streak.count++
+	if streak.count < rejectionsBeforeNotice {
+		s.rejections[user.ID] = streak
+		return
+	}
+	delete(s.rejections, user.ID)
+	if err := s.DB.MarkAppleMusicTokenRejected(user.ID, *user.AppleMusicUserToken); err != nil {
+		s.logger.Printf("failed to record rejected token for user %d: %v", user.ID, err)
+	}
+}
+
+// ProcessUser checks for new Apple Music tracks and processes them.
 func (s *Service) ProcessUser(ctx context.Context, user *models.User) error {
 	if user.AppleMusicUserToken == nil || *user.AppleMusicUserToken == "" {
 		return nil
@@ -568,6 +623,7 @@ func (s *Service) ProcessUser(ctx context.Context, user *models.User) error {
 
 	// Fetch only the most recent track
 	currentAppleTrack, err := s.GetCurrentAppleMusicTrack(ctx, user)
+	s.noteTokenResult(user, err)
 	if err != nil {
 		s.logger.Printf("failed to get current Apple Music track for user %d: %v", user.ID, err)
 		return err

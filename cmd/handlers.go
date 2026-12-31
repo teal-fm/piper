@@ -53,7 +53,7 @@ func home(database *db.DB, pg *pages.Pages, lastfmService *lastfm.Service, atpro
 		}
 
 		params := HomeParams{
-			NavBar:      pages.NewNavBar(user, isLoggedIn),
+			NavBar:      withLastPlays(database, userID, pages.NewNavBar(user, isLoggedIn)),
 			BuildTime:   buildTime,
 			Agent:       models.SubmissionAgent,
 			LoginError:  pages.LoginErrorMessage(r.URL.Query().Get("login_error")),
@@ -64,6 +64,29 @@ func home(database *db.DB, pg *pages.Pages, lastfmService *lastfm.Service, atpro
 			log.Printf("Error executing template: %v", err)
 		}
 	}
+}
+
+// withLastPlays adds when the services that need reconnecting last recorded a
+// play. Best-effort: the card leaves the date out when it isn't known.
+func withLastPlays(database *db.DB, userID int64, nav pages.NavBar) pages.NavBar {
+	lastPlay := func(source db.TrackSource) time.Time {
+		track, err := database.GetLatestTrackForService(userID, source)
+		if err != nil {
+			log.Printf("Error fetching latest %s track for user %d: %v", source, userID, err)
+		}
+		if track == nil {
+			return time.Time{}
+		}
+		return track.Timestamp
+	}
+
+	if nav.SpotifyNeedsReconnect {
+		nav.SpotifyLastPlay = lastPlay(db.SourceSpotify)
+	}
+	if nav.AppleMusicNeedsReconnect {
+		nav.AppleMusicLastPlay = lastPlay(db.SourceAppleMusic)
+	}
+	return nav
 }
 
 // backfillProfile caches the handle and avatar for users who logged in before

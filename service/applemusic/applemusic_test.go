@@ -410,3 +410,70 @@ func TestGetCurrentAppleMusicTrackSkipsUnneededCatalogLookup(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessUserRecordsRejectedToken(t *testing.T) {
+	testDB := newTestDB(t)
+	status, body := http.StatusOK, `{"data":[]}`
+	svc := newTestService(t, testDB, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: status, Status: http.StatusText(status), Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	}))
+	userID := createTestUser(t, testDB).ID
+
+	// Each poll loads the user again, as the tracker does.
+	poll := func(code int, times int) *models.User {
+		t.Helper()
+		status, body = code, `{"errors":[{"status":"x","code":"40300","title":"Forbidden","detail":"Invalid authentication"}]}`
+		if code == http.StatusOK {
+			body = `{"data":[]}`
+		}
+		for range times {
+			user, err := testDB.GetUserByID(userID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := svc.ProcessUser(context.Background(), user); (err == nil) != (code == http.StatusOK) {
+				t.Fatalf("ProcessUser with status %d: err = %v", code, err)
+			}
+		}
+		user, err := testDB.GetUserByID(userID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return user
+	}
+
+	if poll(http.StatusForbidden, rejectionsBeforeNotice-1).AppleMusicNeedsReconnect() {
+		t.Error("asked to reconnect before enough rejections in a row")
+	}
+	poll(http.StatusOK, 1)
+	if poll(http.StatusForbidden, rejectionsBeforeNotice-1).AppleMusicNeedsReconnect() {
+		t.Error("a success in between didn't start the count again")
+	}
+	poll(http.StatusOK, 1)
+
+	poll(http.StatusForbidden, rejectionsBeforeNotice-1)
+	if err := testDB.UpdateAppleMusicUserToken(userID, "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if poll(http.StatusForbidden, 1).AppleMusicNeedsReconnect() {
+		t.Fatal("replacement inherited previous token's rejections")
+	}
+	poll(http.StatusOK, 1)
+
+	// None of these are about the user's token.
+	for _, code := range []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusInternalServerError} {
+		if poll(code, rejectionsBeforeNotice+1).AppleMusicNeedsReconnect() {
+			t.Errorf("asked to reconnect after status %d", code)
+		}
+	}
+
+	if !poll(http.StatusForbidden, rejectionsBeforeNotice).AppleMusicNeedsReconnect() {
+		t.Error("not asked to reconnect after enough rejections in a row")
+	}
+	if !poll(http.StatusInternalServerError, 1).AppleMusicNeedsReconnect() {
+		t.Error("an unrelated failure withdrew the notice")
+	}
+	if poll(http.StatusOK, 1).AppleMusicNeedsReconnect() {
+		t.Error("still asked to reconnect after Apple accepted the token")
+	}
+}

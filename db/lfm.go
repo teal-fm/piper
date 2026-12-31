@@ -109,5 +109,5 @@ func (db *DB) SaveLastFMTrack(userID int64, sourceIdentity string, track *models
 	if sourceIdentity == "" {
 		return 0, errors.New("Last.fm source identity is required")
 	}
-	return db.saveTrack(userID, SourceLastfm, track, &sourceIdentity)
+	return db.saveTrack(userID, SourceLastfm, track, &sourceIdentity, nil)
 }

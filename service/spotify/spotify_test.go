@@ -3,6 +3,7 @@ package spotify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -1598,6 +1599,9 @@ func TestRefreshTokenForUser_TransientFailureKeepsRefreshToken(t *testing.T) {
 	if reloaded.RefreshToken == nil || *reloaded.RefreshToken != "refresh" {
 		t.Errorf("RefreshToken = %v, want it kept for the next retry", reloaded.RefreshToken)
 	}
+	if reloaded.SpotifyNeedsReconnect() {
+		t.Error("asked to reconnect over a transient failure")
+	}
 
 	if _, exists := service.userTokens[userID]; exists {
 		t.Error("expected the stale cached access token to be dropped")
@@ -1627,6 +1631,20 @@ func TestRefreshTokenForUser_InvalidGrantClearsRefreshToken(t *testing.T) {
 	}
 	if reloaded.RefreshToken != nil && *reloaded.RefreshToken != "" {
 		t.Errorf("RefreshToken = %v, want the dead token cleared", *reloaded.RefreshToken)
+	}
+	if !reloaded.SpotifyNeedsReconnect() {
+		t.Error("expected the user to be asked to reconnect")
+	}
+
+	// Signing in to the same Spotify account again fixes it.
+	if err := database.UpdateUserToken(userID, "access2", "refresh2", time.Now().UTC().Add(time.Hour)); err != nil {
+		t.Fatalf("Failed to reconnect: %v", err)
+	}
+	if reloaded, err = database.GetUserByID(userID); err != nil {
+		t.Fatalf("Failed to reload user: %v", err)
+	}
+	if reloaded.SpotifyNeedsReconnect() {
+		t.Error("still asked to reconnect after signing in again")
 	}
 }
 
@@ -1783,5 +1801,159 @@ func TestUnlinkSpotifyThenRelink(t *testing.T) {
 	}
 	if user.Username == nil || *user.Username != "LAW" {
 		t.Error("expected the username to be restored on re-link")
+	}
+}
+
+// ===== Rate Limit Tests =====
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func rateLimitedResponse(req *http.Request, retryAfter string) *http.Response {
+	header := make(http.Header)
+	if retryAfter != "" {
+		header.Set("Retry-After", retryAfter)
+	}
+	return &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Body:       io.NopCloser(strings.NewReader(`{"error":{"status":429,"message":"API rate limit exceeded"}}`)),
+		Header:     header,
+		Request:    req,
+	}
+}
+
+func TestParseRetryAfter(t *testing.T) {
+	testCases := []struct {
+		name     string
+		value    string
+		expected time.Duration
+	}{
+		{"seconds", "12", 12 * time.Second},
+		{"surrounding space", " 5 ", 5 * time.Second},
+		{"longer than an hour", "7200", 2 * time.Hour},
+		{"missing", "", defaultRateLimitWait},
+		{"zero", "0", defaultRateLimitWait},
+		{"negative", "-3", defaultRateLimitWait},
+		{"not a number", "soon", defaultRateLimitWait},
+		{"absurd", "999999999999", maxRateLimitWait},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseRetryAfter(tc.value); got != tc.expected {
+				t.Errorf("parseRetryAfter(%q) = %v, want %v", tc.value, got, tc.expected)
+			}
+		})
+	}
+}
+
+// One user's 429 covers everyone, so nobody else is asked for until it passes.
+func TestFetchAllUserTracks_StopsWhenRateLimited(t *testing.T) {
+	var requests int
+	limited := true
+	playingNow := &mockPlayingNowService{}
+	service := newTestService(nil, playingNow)
+	service.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		if limited {
+			return rateLimitedResponse(req, "120"), nil
+		}
+		return &http.Response{StatusCode: http.StatusNoContent, Body: http.NoBody, Header: make(http.Header), Request: req}, nil
+	})}
+	for userID := range int64(3) {
+		service.userTokens[userID+1] = "access"
+		service.userPlayStates[userID+1] = &userPlayState{track: &models.Track{URL: "x"}, accumulatedMs: 1000, lastPollTime: time.Now()}
+	}
+
+	service.fetchAllUserTracks(context.Background())
+	if requests != 1 {
+		t.Fatalf("made %d requests, want 1", requests)
+	}
+	if wait := service.rateLimitWait(currentlyPlayingURL); wait <= 110*time.Second || wait > 120*time.Second {
+		t.Errorf("rateLimitWait() = %v, want about 120s", wait)
+	}
+
+	service.fetchAllUserTracks(context.Background())
+	if requests != 1 {
+		t.Errorf("made %d requests while rate limited, want no more than the first", requests)
+	}
+
+	// Being told to wait says nothing about what anyone is listening to.
+	if len(playingNow.clearCalls) != 0 {
+		t.Errorf("cleared now playing for %v while rate limited", playingNow.clearCalls)
+	}
+	for userID, state := range service.userPlayStates {
+		if state.isPaused || state.accumulatedMs != 1000 {
+			t.Errorf("play state for user %d changed while rate limited: %+v", userID, state)
+		}
+	}
+
+	limited = false
+	service.rateLimitedUntil[currentlyPlayingURL] = time.Now().Add(-time.Second)
+	service.fetchAllUserTracks(context.Background())
+	if requests != 4 {
+		t.Errorf("made %d requests in total, want all 3 users polled again once the limit passed", requests)
+	}
+}
+
+// Losing the ISRC lookup costs some metadata; it mustn't stop tracking.
+func TestFetchCurrentTrack_ISRCRateLimitKeepsPolling(t *testing.T) {
+	var lookups, polls int
+	service := newTestService(nil, &mockPlayingNowService{})
+	service.userTokens[1] = "access"
+	service.userTokens[2] = "access"
+	service.httpClient = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.HasPrefix(req.URL.Path, "/v1/tracks/") {
+			lookups++
+			return rateLimitedResponse(req, "60"), nil
+		}
+		polls++
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{"item":{"id":"abc","name":"Song","artists":[{"name":"Artist","id":"a"}],"external_urls":{"spotify":"https://open.spotify.com/track/abc"},"duration_ms":180000},"is_playing":true}`)),
+			Header:     make(http.Header),
+			Request:    req,
+		}, nil
+	})}
+
+	for _, userID := range []int64{1, 2} {
+		resp, err := service.FetchCurrentTrack(userID)
+		if err != nil || resp.Track == nil {
+			t.Fatalf("FetchCurrentTrack(%d) = %+v, %v, want the track without an ISRC", userID, resp, err)
+		}
+	}
+	if polls != 2 {
+		t.Errorf("polled %d times, want 2", polls)
+	}
+	if lookups != 1 {
+		t.Errorf("looked up %d ISRCs, want no more once rate limited", lookups)
+	}
+	if service.rateLimitWait(currentlyPlayingURL) != 0 {
+		t.Error("polling was paused by a limit on another endpoint")
+	}
+}
+
+func TestRefreshRateLimitAppliesAcrossUsers(t *testing.T) {
+	svc := newRefreshTestService(t, setupTestDB(t), http.StatusTooManyRequests, "")
+	calls := 0
+	svc.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return rateLimitedResponse(r, "120"), nil
+	})
+	token := "refresh"
+	for _, id := range []int64{1, 2} {
+		svc.userTokens[id] = "expired"
+		if _, err := svc.refreshTokenForUser(&models.User{ID: id, RefreshToken: &token}); !errors.Is(err, errRateLimited) {
+			t.Fatalf("got %v", err)
+		}
+		if _, ok := svc.userTokens[id]; ok {
+			t.Fatal("retained expired access token")
+		}
+	}
+	if calls != 1 || svc.rateLimitWait(tokenURL) < 110*time.Second || svc.rateLimitWait(currentlyPlayingURL) > 0 {
+		t.Fatal("refresh cooldown was not isolated and shared across users")
 	}
 }

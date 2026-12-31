@@ -38,7 +38,7 @@ func TestBacklogPaginationAndDistinctSameSecondListens(t *testing.T) {
 			user := linkedUser(t, database, "listener", "secret")
 			watermark := time.Unix(100, 0).UTC()
 			user.ListenBrainzSyncedAt = &watermark
-			if err := database.SaveListenBrainzSyncTimestamp(user.ID, watermark); err != nil {
+			if err := database.SaveListenBrainzSyncTimestamp(user, watermark); err != nil {
 				t.Fatal(err)
 			}
 			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
