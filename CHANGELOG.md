@@ -1,5 +1,21 @@
 # piper
 
+## 0.5.0
+
+### Minor Changes
+
+- Optionally follow linked ListenBrainz accounts over ListenBrainz's live feed, instead of asking about each one in turn. Turn it on with `LISTENBRAINZ_LIVE_URL`. ([#123](https://github.com/teal-fm/piper/pull/123))
+
+- Show when Spotify or Apple Music has stopped accepting an account's sign-in, with the last recorded play and a link to reconnect. Before, this only reached the server log and the service still looked connected. ([#123](https://github.com/teal-fm/piper/pull/123))
+
+### Patch Changes
+
+- Fix Spotify play-state tracking so zero-duration tracks do not re-stamp on every poll and short tracks that cross both the stamp threshold and duration in a single poll still get stamped. ([#121](https://github.com/teal-fm/piper/pull/121))
+
+- Wait as long as Spotify asks after a 429 before polling it again, instead of asking for every user again on the next tick. ([#123](https://github.com/teal-fm/piper/pull/123))
+
+- Let people unlink a service after the server disables it. Suggest available Last.fm or ListenBrainz connections when neither is active. For Spotify and Apple Music, show the last recorded play date when available. ([`a9c3b10`](https://github.com/teal-fm/piper/commit/a9c3b1032174eb6afc4d9340d95ed73a25ca9f0d))
+
 ## 0.4.0
 
 ### Minor Changes
