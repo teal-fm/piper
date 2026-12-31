@@ -31,6 +31,7 @@ type feedNews struct {
 	connected bool
 	// reconnected is set when the feed came up, so anything could have been missed.
 	reconnected bool
+	followed    []string
 	// listened holds the usernames that have a new completed listen.
 	listened []string
 	// playing holds the latest playing-now listen for each username.
@@ -54,6 +55,7 @@ type feed struct {
 	names     map[string]struct{}
 	connected bool
 	fresh     bool
+	followed  []string
 	listened  map[string]struct{}
 	order     []string
 	playing   map[string]*models.ListenBrainzPayload
@@ -103,8 +105,9 @@ func (f *feed) follow(names map[string]struct{}) {
 func (f *feed) collect() feedNews {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	news := feedNews{connected: f.connected, reconnected: f.fresh, listened: f.order, playing: f.playing}
+	news := feedNews{connected: f.connected, reconnected: f.fresh, followed: f.followed, listened: f.order, playing: f.playing}
 	f.fresh = false
+	f.followed = nil
 	f.order = nil
 	f.listened = make(map[string]struct{})
 	f.playing = make(map[string]*models.ListenBrainzPayload)
@@ -236,6 +239,12 @@ func (f *feed) sendNames(ctx context.Context, conn *websocket.Conn) error {
 				return err
 			}
 			sent[name] = struct{}{}
+			// Catch up after subscribing. An earlier check can miss listens while
+			// other usernames are still being sent.
+			f.mu.Lock()
+			f.followed = append(f.followed, name)
+			f.mu.Unlock()
+			signal(f.news)
 			select {
 			case <-ctx.Done():
 				return ctx.Err()

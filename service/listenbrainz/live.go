@@ -34,6 +34,7 @@ type liveTracker struct {
 	retryInterval time.Duration
 	playingGrace  time.Duration
 
+	nextQueue int
 	connected bool
 	users     map[int64]*models.User
 	byName    map[string][]int64
@@ -108,11 +109,9 @@ func (t *liveTracker) run(ctx context.Context, interval time.Duration) {
 		select {
 		case <-t.feed.news:
 			t.takeNews()
-			continue
 		case <-ticker.C:
 			t.loadUsers()
 			t.queueDue()
-			continue
 		default:
 		}
 		if t.next(ctx) {
@@ -135,6 +134,7 @@ func (t *liveTracker) loadUsers() {
 		t.logger.Printf("Could not load linked users: %v", err)
 		return
 	}
+	previous := t.users
 	t.users = make(map[int64]*models.User, len(linked))
 	t.byName = make(map[string][]int64, len(linked))
 	names := make(map[string]struct{}, len(linked))
@@ -146,7 +146,11 @@ func (t *liveTracker) loadUsers() {
 		t.users[user.ID] = user
 		t.byName[name] = append(t.byName[name], user.ID)
 		names[name] = struct{}{}
-		if _, ok := t.nextCheck[user.ID]; !ok {
+		old := previous[user.ID]
+		if old == nil || *old.ListenBrainzUsername != name || *old.ListenBrainzToken != *user.ListenBrainzToken {
+			delete(t.playing, user.ID)
+			delete(t.playingEnds, user.ID)
+			t.UnloadUser(user.ID)
 			t.nextCheck[user.ID] = time.Time{}
 			t.checks.push(user.ID)
 		}
@@ -167,7 +171,9 @@ func (t *liveTracker) takeNews() {
 	t.connected = news.connected
 	if news.reconnected {
 		t.logger.Printf("Live feed connected, following %d accounts", len(t.byName))
-		for id := range t.users {
+	}
+	for _, name := range news.followed {
+		for _, id := range t.byName[name] {
 			t.checks.push(id)
 		}
 	}
@@ -192,40 +198,78 @@ func (t *liveTracker) queueDue() {
 	}
 }
 
-// next does the most urgent thing there is to do, if anything.
+// Rotate between queues so even a continuous stream of events leaves
+// room for retries, clearing expired songs and reconciliation.
 func (t *liveTracker) next(ctx context.Context) bool {
+	queues := [...]func(context.Context) bool{t.publishNext, t.syncNext, t.expireNext, t.checkNext}
+	for range queues {
+		run := queues[t.nextQueue]
+		t.nextQueue = (t.nextQueue + 1) % len(queues)
+		if run(ctx) {
+			return true
+		}
+	}
+	return false
+}
+
+// A notification can arrive after unlinking but before the next user reload.
+func (t *liveTracker) currentUser(id int64) *models.User {
+	user := t.users[id]
+	if user != nil {
+		if err := t.db.CheckListenBrainzLink(user); err != nil {
+			t.logger.Printf("Skipping stale or unavailable ListenBrainz link for user %d: %v", id, err)
+			t.nextCheck[id] = time.Time{}
+			return nil
+		}
+	}
+	return user
+}
+
+func (t *liveTracker) publishNext(ctx context.Context) bool {
 	for id, listen := range t.playing {
 		delete(t.playing, id)
-		if user := t.users[id]; user != nil {
+		if user := t.currentUser(id); user != nil {
 			t.nowPlaying(ctx, user, listen)
 		}
 		return true
 	}
-	if id, ok := t.listened.pop(); ok {
-		if user := t.users[id]; user != nil {
+	return false
+}
+
+func (t *liveTracker) syncNext(ctx context.Context) bool {
+	id, ok := t.listened.pop()
+	if ok {
+		if user := t.currentUser(id); user != nil {
 			t.finish(user, t.syncListens(ctx, user), false)
 		}
-		return true
 	}
+	return ok
+}
+
+func (t *liveTracker) expireNext(ctx context.Context) bool {
 	now := time.Now()
 	for id, ends := range t.playingEnds {
-		if now.Before(ends) {
+		if now.Before(ends) || t.playing[id] != nil {
 			continue
 		}
 		delete(t.playingEnds, id)
-		if user := t.users[id]; user != nil {
+		if user := t.currentUser(id); user != nil {
 			t.checkPlaying(ctx, user)
 		}
 		return true
 	}
-	if id, ok := t.checks.pop(); ok {
-		if user := t.users[id]; user != nil {
+	return false
+}
+
+func (t *liveTracker) checkNext(ctx context.Context) bool {
+	id, ok := t.checks.pop()
+	if ok {
+		if user := t.currentUser(id); user != nil {
 			t.finish(user, t.SyncUser(ctx, user), true)
 			t.watchPlaying(user.ID, 0)
 		}
-		return true
 	}
-	return false
+	return ok
 }
 
 func (t *liveTracker) nowPlaying(ctx context.Context, user *models.User, listen *models.ListenBrainzPayload) {
@@ -248,6 +292,8 @@ func (t *liveTracker) nowPlaying(ctx context.Context, user *models.User, listen 
 func (t *liveTracker) checkPlaying(ctx context.Context, user *models.User) {
 	if err := t.syncPlayingNow(ctx, user); err != nil {
 		t.logger.Printf("Could not check what user %d is playing: %v", user.ID, err)
+		t.playingEnds[user.ID] = time.Now().Add(t.retryInterval)
+		return
 	}
 	t.watchPlaying(user.ID, t.retryInterval)
 }

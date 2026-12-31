@@ -246,6 +246,9 @@ func (s *Service) publishPlayingNow(ctx context.Context, user *models.User, list
 	if unchanged {
 		return nil
 	}
+	if err := s.db.CheckListenBrainzLink(user); err != nil {
+		return err
+	}
 	cid, err := s.playingNowService.PublishPlayingNowWithCID(ctx, user.ID, &track)
 	if err != nil {
 		return fmt.Errorf("publishing playing-now listen for %s: %w", *user.ListenBrainzUsername, err)
@@ -386,7 +389,7 @@ func (s *Service) syncListens(ctx context.Context, user *models.User) error {
 		}
 
 		s.enrichTrack(ctx, &track)
-		trackID, err := s.db.SaveListenBrainzTrack(user.ID, sourceIdentity, &track)
+		trackID, err := s.db.SaveListenBrainzTrack(user, sourceIdentity, &track)
 		if err != nil {
 			return fmt.Errorf("saving %s by %s: %w", track.Name, artistName, err)
 		}
@@ -397,7 +400,7 @@ func (s *Service) syncListens(ctx context.Context, user *models.User) error {
 		}
 	}
 	if !newest.IsZero() {
-		if err := s.db.SaveListenBrainzSyncTimestamp(user.ID, newest); err != nil {
+		if err := s.db.SaveListenBrainzSyncTimestamp(user, newest); err != nil {
 			return err
 		}
 		advanceUserCursor(user, newest)

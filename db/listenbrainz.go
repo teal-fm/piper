@@ -45,11 +45,28 @@ func (db *DB) ListenBrainzLegacyIdentities(userID int64, track *models.Track) ([
 	return identities, rows.Err()
 }
 
-func (db *DB) SaveListenBrainzTrack(userID int64, sourceIdentity string, track *models.Track) (int64, error) {
+var ErrListenBrainzLinkChanged = errors.New("ListenBrainz account changed during sync")
+
+func checkListenBrainzLink(q interface{ QueryRow(string, ...any) *sql.Row }, user *models.User) error {
+	var exists bool
+	if err := q.QueryRow(`SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND listenbrainz_username = ? AND listenbrainz_token = ?)`, user.ID, user.ListenBrainzUsername, user.ListenBrainzToken).Scan(&exists); err != nil {
+		return err
+	}
+	if !exists {
+		return ErrListenBrainzLinkChanged
+	}
+	return nil
+}
+
+func (db *DB) CheckListenBrainzLink(user *models.User) error {
+	return checkListenBrainzLink(db, user)
+}
+
+func (db *DB) SaveListenBrainzTrack(user *models.User, sourceIdentity string, track *models.Track) (int64, error) {
 	if sourceIdentity == "" {
 		return 0, errors.New("ListenBrainz source identity is required")
 	}
-	return db.saveTrack(userID, SourceListenBrainz, track, &sourceIdentity)
+	return db.saveTrack(user.ID, SourceListenBrainz, track, &sourceIdentity, user)
 }
 
 func (db *DB) LinkListenBrainz(userID int64, username, token string) error {
@@ -135,15 +152,22 @@ func (db *DB) GetUserByListenBrainz(username string) (*models.User, error) {
 	return user, nil
 }
 
-func (db *DB) SaveListenBrainzSyncTimestamp(userID int64, timestamp time.Time) error {
+func (db *DB) SaveListenBrainzSyncTimestamp(user *models.User, timestamp time.Time) error {
 	timestamp = timestamp.UTC()
-	_, err := db.Exec(`
+	result, err := db.Exec(`
 	UPDATE users
 	SET listenbrainz_synced_at = CASE
 	        WHEN listenbrainz_synced_at IS NULL OR listenbrainz_synced_at < ? THEN ?
 	        ELSE listenbrainz_synced_at
 	    END,
 	    updated_at = ?
-	WHERE id = ?`, timestamp, timestamp, time.Now().UTC(), userID)
+	WHERE id = ? AND listenbrainz_username = ? AND listenbrainz_token = ?`, timestamp, timestamp, time.Now().UTC(), user.ID, user.ListenBrainzUsername, user.ListenBrainzToken)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err == nil && n == 0 {
+		return ErrListenBrainzLinkChanged
+	}
 	return err
 }

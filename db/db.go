@@ -541,10 +541,10 @@ func (db *DB) GetAllAppleMusicLinkedUsers() ([]*models.User, error) {
 }
 
 func (db *DB) SaveTrack(userID int64, source TrackSource, track *models.Track) (int64, error) {
-	return db.saveTrack(userID, source, track, nil)
+	return db.saveTrack(userID, source, track, nil, nil)
 }
 
-func (db *DB) saveTrack(userID int64, source TrackSource, track *models.Track, sourceIdentity *string) (int64, error) {
+func (db *DB) saveTrack(userID int64, source TrackSource, track *models.Track, sourceIdentity *string, link *models.User) (int64, error) {
 	if !source.IsValid() {
 		return 0, fmt.Errorf("invalid source %q", source)
 	}
@@ -565,6 +565,12 @@ func (db *DB) saveTrack(userID int64, source TrackSource, track *models.Track, s
 		return 0, err
 	}
 	defer tx.Rollback()
+	// Check the account within this transaction so relinking can't race the insert.
+	if link != nil {
+		if err := checkListenBrainzLink(tx, link); err != nil {
+			return 0, err
+		}
+	}
 	err = tx.QueryRow(`
 	INSERT INTO tracks (user_id, name, submitted_name, recording_mbid, artist, album, release_mbid, url, timestamp, duration_ms, progress_ms, service_base_url, isrc, has_stamped, source, source_identity)
 	VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)

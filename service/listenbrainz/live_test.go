@@ -156,17 +156,17 @@ func (f *fakeListenBrainz) follows(name string) func() bool {
 }
 
 type livePlaying struct {
-	mu     sync.Mutex
-	tracks []string
-	clears int
-	fail   bool
+	mu       sync.Mutex
+	tracks   []string
+	clears   int
+	failures int
 }
 
 func (p *livePlaying) PublishPlayingNowWithCID(_ context.Context, _ int64, track *models.Track) (string, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.fail {
-		p.fail = false
+	if p.failures > 0 {
+		p.failures--
 		return "", fmt.Errorf("try again")
 	}
 	p.tracks = append(p.tracks, track.Name)
@@ -298,7 +298,7 @@ func TestLiveFeedRetriesPlayingNow(t *testing.T) {
 	startLive(t, database, server, shown, func(t *liveTracker) { t.retryInterval = 50 * time.Millisecond })
 	settled(t, server, "rob")
 	shown.mu.Lock()
-	shown.fail = true
+	shown.failures = 2
 	shown.mu.Unlock()
 	server.set(func() { server.playing["rob"] = listenJSON("rob", "One", 0, true) })
 	server.emit("playing_now", listenJSON("rob", "One", 0, true))
@@ -412,5 +412,52 @@ func TestValidateLiveURL(t *testing.T) {
 		if err := ValidateLiveURL(raw); (err == nil) != ok {
 			t.Errorf("ValidateLiveURL(%q) = %v", raw, err)
 		}
+	}
+}
+
+func TestLiveReplacementDiscardsOldWork(t *testing.T) {
+	database, server, shown := testDatabase(t), newFakeListenBrainz(t), &livePlaying{}
+	old := linkedUser(t, database, "rob", "a")
+	svc := testService(database, server.Server, shown)
+	tracker := newLiveTracker(svc, newFeed("", "", svc.httpClient, svc.logger))
+	tracker.loadUsers()
+	tracker.next(t.Context())
+	tracker.playing[old.ID] = &models.ListenBrainzPayload{}
+	tracker.playingEnds[old.ID] = time.Now()
+	tracker.listened.push(old.ID)
+	if err := database.LinkListenBrainz(old.ID, "amy", "b"); err != nil {
+		t.Fatal(err)
+	}
+	tracker.syncNext(t.Context())
+	if server.count("rob listens") != 1 {
+		t.Fatal("stale event fetched the old account")
+	}
+	tracker.loadUsers()
+	if tracker.playing[old.ID] != nil || !tracker.playingEnds[old.ID].IsZero() {
+		t.Fatal("retained old playback")
+	}
+	if !tracker.next(t.Context()) || server.count("amy listens") != 1 {
+		t.Fatal("replacement missed initial sync")
+	}
+}
+
+func TestLiveQueuesMakeProgressUnderLoad(t *testing.T) {
+	database, server, shown := testDatabase(t), newFakeListenBrainz(t), &livePlaying{}
+	busy := linkedUser(t, database, "busy", "a")
+	quiet := linkedUser(t, database, "quiet", "b")
+	svc := testService(database, server.Server, shown)
+	tracker := newLiveTracker(svc, newFeed("", "", svc.httpClient, svc.logger))
+	tracker.loadUsers()
+	tracker.checks = userQueue{}
+	tracker.feed.followed = []string{"quiet"}
+	tracker.takeNews()
+	tracker.playingEnds[quiet.ID] = time.Now()
+	for range 4 {
+		tracker.playing[busy.ID] = &models.ListenBrainzPayload{}
+		tracker.listened.push(busy.ID)
+		tracker.next(t.Context())
+	}
+	if server.count("busy listens") == 0 || server.count("quiet listens") == 0 || server.count("quiet playing-now") != 2 {
+		t.Fatal("feed backlog starved a follow-up check, expiry, or listen")
 	}
 }
