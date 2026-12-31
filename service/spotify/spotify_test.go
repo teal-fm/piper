@@ -3,6 +3,7 @@ package spotify
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"net/http"
@@ -1932,5 +1933,27 @@ func TestFetchCurrentTrack_ISRCRateLimitKeepsPolling(t *testing.T) {
 	}
 	if service.rateLimitWait(currentlyPlayingURL) != 0 {
 		t.Error("polling was paused by a limit on another endpoint")
+	}
+}
+
+func TestRefreshRateLimitAppliesAcrossUsers(t *testing.T) {
+	svc := newRefreshTestService(t, setupTestDB(t), http.StatusTooManyRequests, "")
+	calls := 0
+	svc.httpClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		calls++
+		return rateLimitedResponse(r, "120"), nil
+	})
+	token := "refresh"
+	for _, id := range []int64{1, 2} {
+		svc.userTokens[id] = "expired"
+		if _, err := svc.refreshTokenForUser(&models.User{ID: id, RefreshToken: &token}); !errors.Is(err, errRateLimited) {
+			t.Fatalf("got %v", err)
+		}
+		if _, ok := svc.userTokens[id]; ok {
+			t.Fatal("retained expired access token")
+		}
+	}
+	if calls != 1 || svc.rateLimitWait(tokenURL) < 110*time.Second || svc.rateLimitWait(currentlyPlayingURL) > 0 {
+		t.Fatal("refresh cooldown was not isolated and shared across users")
 	}
 }

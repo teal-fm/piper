@@ -492,12 +492,12 @@ func (db *DB) MarkAppleMusicTokenRejected(userID int64, userToken string) error 
 }
 
 // ClearAppleMusicTokenRejected records that Apple accepts the user's token again.
-func (db *DB) ClearAppleMusicTokenRejected(userID int64) error {
+func (db *DB) ClearAppleMusicTokenRejected(userID int64, userToken string) error {
 	_, err := db.Exec(`
         UPDATE users
         SET applemusic_rejected_at = NULL, updated_at = ?
-        WHERE id = ?`,
-		time.Now().UTC(), userID)
+        WHERE id = ? AND applemusic_user_token = ?`,
+		time.Now().UTC(), userID, userToken)
 	return err
 }
 

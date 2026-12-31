@@ -61,7 +61,7 @@ type Service struct {
 	logger     *log.Logger
 
 	// Polls in a row that were refused, by user. Only the tracker uses it.
-	rejections map[int64]int
+	rejections map[int64]tokenRejections
 }
 
 func NewService(teamID, keyID, privateKeyPath string) *Service {
@@ -574,14 +574,18 @@ func (s *Service) populateCatalogMetadata(ctx context.Context, userToken string,
 	return nil
 }
 
-// ProcessUser checks for new Apple Music tracks and processes them
+type tokenRejections struct {
+	fingerprint [sha256.Size]byte
+	count       int
+}
+
 // noteTokenResult keeps track of whether Apple still accepts the user's token.
 // Any other failure says nothing about it, so those change nothing.
 func (s *Service) noteTokenResult(user *models.User, err error) {
 	if err == nil {
 		delete(s.rejections, user.ID)
 		if user.AppleMusicRejectedAt != nil {
-			if err := s.DB.ClearAppleMusicTokenRejected(user.ID); err != nil {
+			if err := s.DB.ClearAppleMusicTokenRejected(user.ID, *user.AppleMusicUserToken); err != nil {
 				s.logger.Printf("failed to clear rejected token for user %d: %v", user.ID, err)
 			}
 		}
@@ -593,10 +597,16 @@ func (s *Service) noteTokenResult(user *models.User, err error) {
 	}
 
 	if s.rejections == nil {
-		s.rejections = make(map[int64]int)
+		s.rejections = make(map[int64]tokenRejections)
 	}
-	s.rejections[user.ID]++
-	if s.rejections[user.ID] < rejectionsBeforeNotice {
+	fingerprint := sha256.Sum256([]byte(*user.AppleMusicUserToken))
+	streak := s.rejections[user.ID]
+	if streak.fingerprint != fingerprint {
+		streak = tokenRejections{fingerprint: fingerprint}
+	}
+	streak.count++
+	if streak.count < rejectionsBeforeNotice {
+		s.rejections[user.ID] = streak
 		return
 	}
 	delete(s.rejections, user.ID)
@@ -605,6 +615,7 @@ func (s *Service) noteTokenResult(user *models.User, err error) {
 	}
 }
 
+// ProcessUser checks for new Apple Music tracks and processes them.
 func (s *Service) ProcessUser(ctx context.Context, user *models.User) error {
 	if user.AppleMusicUserToken == nil || *user.AppleMusicUserToken == "" {
 		return nil

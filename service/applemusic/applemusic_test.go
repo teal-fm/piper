@@ -451,6 +451,15 @@ func TestProcessUserRecordsRejectedToken(t *testing.T) {
 	}
 	poll(http.StatusOK, 1)
 
+	poll(http.StatusForbidden, rejectionsBeforeNotice-1)
+	if err := testDB.UpdateAppleMusicUserToken(userID, "replacement"); err != nil {
+		t.Fatal(err)
+	}
+	if poll(http.StatusForbidden, 1).AppleMusicNeedsReconnect() {
+		t.Fatal("replacement inherited previous token's rejections")
+	}
+	poll(http.StatusOK, 1)
+
 	// None of these are about the user's token.
 	for _, code := range []int{http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusInternalServerError} {
 		if poll(code, rejectionsBeforeNotice+1).AppleMusicNeedsReconnect() {

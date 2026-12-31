@@ -386,7 +386,7 @@ func TestAppleMusicTokenRejected(t *testing.T) {
 		t.Errorf("rejected at %v, want the first time kept (%v)", got, first)
 	}
 
-	if err := db.ClearAppleMusicTokenRejected(uid); err != nil {
+	if err := db.ClearAppleMusicTokenRejected(uid, "old"); err != nil {
 		t.Fatalf("clear: %v", err)
 	}
 	if got := rejectedAt(); got != nil {

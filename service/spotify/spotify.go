@@ -33,6 +33,7 @@ const maxDeltaMs int64 = 30000
 const maxSkipDeltaMs int64 = 30000
 
 const (
+	tokenURL            = "https://accounts.spotify.com/api/token"
 	currentlyPlayingURL = "https://api.spotify.com/v1/me/player/currently-playing"
 	tracksURL           = "https://api.spotify.com/v1/tracks/"
 )
@@ -267,7 +268,13 @@ func (s *Service) refreshTokenForUser(user *models.User) (string, error) {
 	data.Set("grant_type", "refresh_token")
 	data.Set("refresh_token", *user.RefreshToken)
 
-	req, err := http.NewRequest("POST", "https://accounts.spotify.com/api/token", strings.NewReader(data.Encode()))
+	if wait := s.rateLimitWait(tokenURL); wait > 0 {
+		s.mu.Lock()
+		delete(s.userTokens, userID)
+		s.mu.Unlock()
+		return "", fmt.Errorf("%w for another %s", errRateLimited, wait.Round(time.Second))
+	}
+	req, err := http.NewRequest("POST", tokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return "", fmt.Errorf("failed to create refresh request: %w", err)
 	}
@@ -287,6 +294,13 @@ func (s *Service) refreshTokenForUser(user *models.User) (string, error) {
 		}
 	}(resp.Body)
 
+	if resp.StatusCode == http.StatusTooManyRequests {
+		s.setRateLimit(tokenURL, parseRetryAfter(resp.Header.Get("Retry-After")))
+		s.mu.Lock()
+		delete(s.userTokens, userID)
+		s.mu.Unlock()
+		return "", errRateLimited
+	}
 	body, readErr := io.ReadAll(resp.Body)
 	if readErr != nil {
 		return "", fmt.Errorf("failed to read refresh response body: %w", readErr)
