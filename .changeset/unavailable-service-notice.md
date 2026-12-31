@@ -2,4 +2,4 @@
 "piper": patch
 ---
 
-Tell people with a linked service the server no longer offers when it last recorded a play, and point them to Last.fm or ListenBrainz if they have neither connected. Before, the card only said "Unavailable on this server" and gave no way to unlink.
+Let people unlink a service after the server disables it. Suggest available Last.fm or ListenBrainz connections when neither is active. For Spotify and Apple Music, show the last recorded play date when available.
