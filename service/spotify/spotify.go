@@ -761,8 +761,18 @@ func (s *Service) computeStateUpdate(userID int64, resp *SpotifyTrackResponse) s
 		state.lastPollTime = now
 	}
 
+	// Check for stamp threshold before wrapping on repeat so a poll that crosses
+	// both the threshold and track duration does not drop the completed play.
+	// We stamp a track iff we've played more than half or 30 seconds, whichever is greater
+	stampThreshold := max(track.DurationMs/2, 30000)
+	if (track.DurationMs <= 0 || track.DurationMs > stampThreshold) && state.accumulatedMs > stampThreshold && !state.hasStamped {
+		state.hasStamped = true
+		action.stampTrack = true
+		action.accumulatedMs = state.accumulatedMs
+	}
+
 	// Check for song repeat (accumulated >= duration)
-	if state.accumulatedMs >= track.DurationMs {
+	if track.DurationMs > 0 && state.accumulatedMs >= track.DurationMs {
 		// Subtract duration rather than setting to 0 to account for
 		// polling latency (leaves acc > 0 after in many cases).
 		state.accumulatedMs -= track.DurationMs
@@ -771,15 +781,6 @@ func (s *Service) computeStateUpdate(userID int64, resp *SpotifyTrackResponse) s
 			"Song repeat detected for user %d: %s (acc: %dms, dur: %dms)",
 			userID, track.Name, state.accumulatedMs, state.track.DurationMs,
 		)
-	}
-
-	// Check for stamp threshold
-	// We stamp a track iff we've played more than half or 30 seconds, whichever is greater
-	stampThreshold := max(track.DurationMs/2, 30000)
-	if state.accumulatedMs > stampThreshold && !state.hasStamped {
-		state.hasStamped = true
-		action.stampTrack = true
-		action.accumulatedMs = state.accumulatedMs
 	}
 
 	return action
